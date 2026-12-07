@@ -149,29 +149,24 @@ fn extract_text(path: &Path, kind: &str, allow_ocr: bool) -> (String, bool) {
             .arg(path)
             .arg("-")
             .output()
-        {
-            if out.status.success() {
+            && out.status.success() {
                 let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
                 if !text.is_empty() {
                     return (text.chars().take(16_000).collect(), true);
                 }
             }
-        }
         return (String::new(), false);
     }
-    if allow_ocr && (kind == "screenshot" || kind == "image") && on_ac_power() {
-        if let Ok(out) = Command::new("nice")
+    if allow_ocr && (kind == "screenshot" || kind == "image") && on_ac_power()
+        && let Ok(out) = Command::new("nice")
             .args(["-n", "19", "tesseract"])
             .arg(path)
             .args(["stdout", "--psm", "3", "-l", "eng"])
             .output()
-        {
-            if out.status.success() {
+            && out.status.success() {
                 let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
                 return (text.chars().take(8_000).collect(), true);
             }
-        }
-    }
     (String::new(), false)
 }
 
@@ -253,12 +248,11 @@ pub fn index_roots(
                     |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
                 )
                 .ok();
-            if let Some((_, old_m, old_s, old_ocr)) = existing {
-                if old_m == mtime && old_s == size && (!with_ocr || old_ocr == 1) {
+            if let Some((_, old_m, old_s, old_ocr)) = existing
+                && old_m == mtime && old_s == size && (!with_ocr || old_ocr == 1) {
                     skipped += 1;
                     continue;
                 }
-            }
 
             let ext = path
                 .extension()
@@ -585,8 +579,8 @@ pub fn search(conn: &Connection, q: &ParsedQuery, limit: usize) -> Result<Vec<Hi
              WHERE files_tri MATCH ?{tri_idx} AND {where_sql}
              ORDER BY f.mtime DESC LIMIT ?{tri_lim}"
         );
-        if let Ok(mut s2) = conn.prepare(&sql_tri) {
-            if let Ok(rows2) = s2.query_map(rusqlite::params_from_iter(tri_vals.iter()), |r| {
+        if let Ok(mut s2) = conn.prepare(&sql_tri)
+            && let Ok(rows2) = s2.query_map(rusqlite::params_from_iter(tri_vals.iter()), |r| {
                 let id: i64 = r.get(0)?;
                 let path: String = r.get(1)?;
                 let name: String = r.get(2)?;
@@ -618,7 +612,6 @@ pub fn search(conn: &Connection, q: &ParsedQuery, limit: usize) -> Result<Vec<Hi
                     hits.push(row);
                 }
             }
-        }
     }
 
     hits.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
@@ -710,7 +703,7 @@ pub fn find_duplicates(conn: &Connection, min_bytes: u64) -> Result<Vec<DupGroup
             }
         }
     }
-    out.sort_by(|a, b| b.size.cmp(&a.size));
+    out.sort_by_key(|g| std::cmp::Reverse(g.size));
     Ok(out)
 }
 

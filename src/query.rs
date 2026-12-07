@@ -124,8 +124,8 @@ pub fn parse_query_at_filtered(
         let raw = tok.raw;
         let low = raw.to_ascii_lowercase();
 
-        if let Some(val) = low.strip_prefix("type:") {
-            if let Some(k) = map_kind(val) {
+        if let Some(val) = low.strip_prefix("type:")
+            && let Some(k) = map_kind(val) {
                 let id = format!("kind:{k}");
                 if !is_removed(&id) && !out.kinds.iter().any(|x| x == k) {
                     out.kinds.push(k.into());
@@ -140,10 +140,9 @@ pub fn parse_query_at_filtered(
                 i += 1;
                 continue;
             }
-        }
 
-        if let Some(val) = low.strip_prefix("from:") {
-            if !val.is_empty() {
+        if let Some(val) = low.strip_prefix("from:")
+            && !val.is_empty() {
                 let id = format!("origin:{val}");
                 if !is_removed(&id) {
                     out.origin = Some(val.into());
@@ -158,10 +157,9 @@ pub fn parse_query_at_filtered(
                 i += 1;
                 continue;
             }
-        }
 
-        if let Some(val) = low.strip_prefix("in:") {
-            if !val.is_empty() {
+        if let Some(val) = low.strip_prefix("in:")
+            && !val.is_empty() {
                 let id = format!("folder:{val}");
                 if !is_removed(&id) {
                     out.folder = Some(val.into());
@@ -176,7 +174,6 @@ pub fn parse_query_at_filtered(
                 i += 1;
                 continue;
             }
-        }
 
         if low == "hidden" || low == "dotfiles" || low == "--hidden" {
             let id = "scope:hidden".to_string();
@@ -383,8 +380,8 @@ pub fn parse_query_at_filtered(
             }
         }
 
-        if let Some(rest) = low.strip_prefix('>') {
-            if let Some(bytes) = parse_size_bytes(rest) {
+        if let Some(rest) = low.strip_prefix('>')
+            && let Some(bytes) = parse_size_bytes(rest) {
                 let id = format!("size:min-{bytes}");
                 if !is_removed(&id) {
                     out.min_bytes = Some(bytes);
@@ -399,10 +396,9 @@ pub fn parse_query_at_filtered(
                 i += 1;
                 continue;
             }
-        }
 
-        if let Some(rest) = low.strip_prefix('<') {
-            if let Some(bytes) = parse_size_bytes(rest) {
+        if let Some(rest) = low.strip_prefix('<')
+            && let Some(bytes) = parse_size_bytes(rest) {
                 let id = format!("size:max-{bytes}");
                 if !is_removed(&id) {
                     out.max_bytes = Some(bytes);
@@ -417,7 +413,6 @@ pub fn parse_query_at_filtered(
                 i += 1;
                 continue;
             }
-        }
 
         if low == "big" || low == "large" || low == "huge" {
             let threshold = if low == "huge" { 100 * 1024 * 1024 } else { 10 * 1024 * 1024 };

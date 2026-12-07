@@ -61,15 +61,13 @@ fn decode_file_uri(uri: &str) -> Option<PathBuf> {
     let raw = stripped.as_bytes();
     let mut i = 0;
     while i < raw.len() {
-        if raw[i] == b'%' && i + 2 < raw.len() {
-            if let Ok(hex) = std::str::from_utf8(&raw[i + 1..i + 3]) {
-                if let Ok(val) = u8::from_str_radix(hex, 16) {
+        if raw[i] == b'%' && i + 2 < raw.len()
+            && let Ok(hex) = std::str::from_utf8(&raw[i + 1..i + 3])
+                && let Ok(val) = u8::from_str_radix(hex, 16) {
                     bytes.push(val);
                     i += 3;
                     continue;
                 }
-            }
-        }
         bytes.push(raw[i]);
         i += 1;
     }
@@ -100,8 +98,8 @@ pub fn load_browser_origins(home: &Path) -> HashMap<PathBuf, (String, String)> {
                 JOIN moz_places p ON a.place_id = p.id
                 WHERE attr.name = 'downloads/destinationFileURI'
             ";
-            if let Ok(mut stmt) = conn.prepare(sql) {
-                if let Ok(rows) = stmt.query_map([], |r| {
+            if let Ok(mut stmt) = conn.prepare(sql)
+                && let Ok(rows) = stmt.query_map([], |r| {
                     Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
                 }) {
                     for row in rows.flatten() {
@@ -111,7 +109,6 @@ pub fn load_browser_origins(home: &Path) -> HashMap<PathBuf, (String, String)> {
                         }
                     }
                 }
-            }
         }
     }
     map
