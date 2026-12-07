@@ -1,5 +1,6 @@
 use crate::origin::{load_browser_origins, origin_from_path_hint, origin_from_xattr};
 use crate::query::ParsedQuery;
+use crate::thumb::cached_thumb;
 use rusqlite::{params, Connection, Result};
 use serde::Serialize;
 use std::collections::HashMap;
@@ -11,13 +12,34 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use walkdir::WalkDir;
 
 #[derive(Debug, Clone, Serialize)]
+pub struct OriginInfo {
+    pub kind: &'static str,
+    pub label: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct MatchInfo {
+    pub field: &'static str,
+    pub ranges: Vec<[usize; 2]>,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct Hit {
+    pub id: i64,
     pub path: String,
     pub name: String,
     pub kind: String,
+    pub mime: String,
     pub size: u64,
     pub mtime: i64,
     pub origin_label: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub origin: Option<OriginInfo>,
+    #[serde(rename = "match")]
+    pub match_info: MatchInfo,
+    pub thumb: Option<String>,
     pub snippet: String,
     pub score: f64,
 }
@@ -293,6 +315,101 @@ pub fn index_roots(
     Ok((indexed, skipped))
 }
 
+pub fn mime_for_ext(ext: &str) -> &'static str {
+    match ext {
+        "pdf" => "application/pdf",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "webp" => "image/webp",
+        "avif" => "image/avif",
+        "gif" => "image/gif",
+        "svg" => "image/svg+xml",
+        "heic" => "image/heic",
+        "mp4" => "video/mp4",
+        "mkv" => "video/x-matroska",
+        "webm" => "video/webm",
+        "mov" => "video/quicktime",
+        "mp3" => "audio/mpeg",
+        "flac" => "audio/flac",
+        "ogg" => "audio/ogg",
+        "wav" => "audio/wav",
+        "m4a" => "audio/mp4",
+        "opus" => "audio/opus",
+        "md" => "text/markdown",
+        "txt" => "text/plain",
+        "csv" => "text/csv",
+        "json" => "application/json",
+        "zip" => "application/zip",
+        "tar" => "application/x-tar",
+        "gz" => "application/gzip",
+        "zst" => "application/zstd",
+        "docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        "pptx" => "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        _ => "application/octet-stream",
+    }
+}
+
+fn origin_kind_for(label: &str, url: &str) -> &'static str {
+    let low = label.to_ascii_lowercase();
+    let u = url.to_ascii_lowercase();
+    if low.contains("gmail") || u.contains("mail.google") {
+        "gmail"
+    } else if low.contains("whatsapp") || u.contains("whatsapp") {
+        "whatsapp"
+    } else if low.contains("github") || u.contains("github.com") {
+        "github"
+    } else if !url.is_empty() {
+        "web"
+    } else {
+        "folder"
+    }
+}
+
+fn build_origin(label: &str, url: &str) -> Option<OriginInfo> {
+    if label.is_empty() && url.is_empty() {
+        return None;
+    }
+    Some(OriginInfo {
+        kind: origin_kind_for(label, url),
+        label: if label.is_empty() { url.to_string() } else { label.to_string() },
+        url: if url.is_empty() { None } else { Some(url.to_string()) },
+    })
+}
+
+fn find_match_info(name: &str, snippet: &str, terms: &[String]) -> MatchInfo {
+    if terms.is_empty() {
+        return MatchInfo { field: "name", ranges: Vec::new() };
+    }
+    let name_low = name.to_ascii_lowercase();
+    let mut ranges = Vec::new();
+    for term in terms {
+        let t = term.to_ascii_lowercase();
+        if t.is_empty() {
+            continue;
+        }
+        if let Some(pos) = name_low.find(&t) {
+            ranges.push([pos, pos + t.len()]);
+        }
+    }
+    if !ranges.is_empty() {
+        ranges.sort_by_key(|r| r[0]);
+        return MatchInfo { field: "name", ranges };
+    }
+    let snip_low = snippet.to_ascii_lowercase();
+    for term in terms {
+        let t = term.to_ascii_lowercase();
+        if t.is_empty() {
+            continue;
+        }
+        if let Some(pos) = snip_low.find(&t) {
+            ranges.push([pos, pos + t.len()]);
+        }
+    }
+    ranges.sort_by_key(|r| r[0]);
+    MatchInfo { field: if ranges.is_empty() { "path" } else { "body" }, ranges }
+}
+
 pub fn search(conn: &Connection, q: &ParsedQuery, limit: usize) -> Result<Vec<Hit>> {
     let mut clauses: Vec<String> = Vec::new();
     let mut values: Vec<rusqlite::types::Value> = Vec::new();
@@ -352,25 +469,41 @@ pub fn search(conn: &Connection, q: &ParsedQuery, limit: usize) -> Result<Vec<Hi
     if q.terms.is_empty() {
         values.push((limit as i64).into());
         let sql = format!(
-            "SELECT f.path, f.name, f.kind, f.size, f.mtime, f.origin_label, substr(f.body, 1, 140), f.open_count
+            "SELECT f.id, f.path, f.name, f.ext, f.kind, f.size, f.mtime, f.origin_label, f.origin_url, substr(f.body, 1, 180), f.open_count
              FROM files f WHERE {where_sql}
              ORDER BY f.mtime DESC LIMIT ?{}",
             values.len()
         );
         let mut stmt = conn.prepare(&sql)?;
         let rows = stmt.query_map(rusqlite::params_from_iter(values.iter()), |r| {
-            let mtime: i64 = r.get(4)?;
-            let opens: i64 = r.get(7)?;
+            let id: i64 = r.get(0)?;
+            let path: String = r.get(1)?;
+            let name: String = r.get(2)?;
+            let ext: String = r.get(3)?;
+            let kind: String = r.get(4)?;
+            let mtime: i64 = r.get(6)?;
+            let origin_label: String = r.get(7)?;
+            let origin_url: String = r.get(8)?;
+            let snippet: String = r.get(9)?;
+            let opens: i64 = r.get(10)?;
             let age_days = ((now_s - mtime as f64).max(0.0)) / 86400.0;
             let score = (opens as f64 * 2.0) + 10.0 / (1.0 + age_days / 7.0);
+            let thumb = cached_thumb(Path::new(&path));
+            let origin = build_origin(&origin_label, &origin_url);
+            let match_info = find_match_info(&name, &snippet, &q.terms);
             Ok(Hit {
-                path: r.get(0)?,
-                name: r.get(1)?,
-                kind: r.get(2)?,
-                size: r.get::<_, i64>(3)? as u64,
+                id,
+                path,
+                name,
+                kind,
+                mime: mime_for_ext(&ext).to_string(),
+                size: r.get::<_, i64>(5)? as u64,
                 mtime,
-                origin_label: r.get(5)?,
-                snippet: r.get(6)?,
+                origin_label,
+                origin,
+                match_info,
+                thumb,
+                snippet,
                 score,
             })
         })?;
@@ -392,8 +525,8 @@ pub fn search(conn: &Connection, q: &ParsedQuery, limit: usize) -> Result<Vec<Hi
     let lim_idx = values.len();
 
     let sql = format!(
-        "SELECT f.path, f.name, f.kind, f.size, f.mtime, f.origin_label,
-                snippet(files_fts, 3, '', '', '…', 14),
+        "SELECT f.id, f.path, f.name, f.ext, f.kind, f.size, f.mtime, f.origin_label, f.origin_url,
+                snippet(files_fts, 3, '', '', '…', 18),
                 bm25(files_fts, 8.0, 2.0, 3.0, 1.5),
                 f.open_count
          FROM files_fts
@@ -404,19 +537,35 @@ pub fn search(conn: &Connection, q: &ParsedQuery, limit: usize) -> Result<Vec<Hi
     );
     let mut stmt = conn.prepare(&sql)?;
     let rows = stmt.query_map(rusqlite::params_from_iter(values.iter()), |r| {
-        let mtime: i64 = r.get(4)?;
-        let bm25: f64 = r.get(7)?;
-        let opens: i64 = r.get(8)?;
+        let id: i64 = r.get(0)?;
+        let path: String = r.get(1)?;
+        let name: String = r.get(2)?;
+        let ext: String = r.get(3)?;
+        let kind: String = r.get(4)?;
+        let mtime: i64 = r.get(6)?;
+        let origin_label: String = r.get(7)?;
+        let origin_url: String = r.get(8)?;
+        let snippet: String = r.get(9)?;
+        let bm25: f64 = r.get(10)?;
+        let opens: i64 = r.get(11)?;
         let age_days = ((now_s - mtime as f64).max(0.0)) / 86400.0;
         let score = (-bm25) + (opens as f64 * 1.5) + 3.0 / (1.0 + age_days / 14.0);
+        let thumb = cached_thumb(Path::new(&path));
+        let origin = build_origin(&origin_label, &origin_url);
+        let match_info = find_match_info(&name, &snippet, &q.terms);
         Ok(Hit {
-            path: r.get(0)?,
-            name: r.get(1)?,
-            kind: r.get(2)?,
-            size: r.get::<_, i64>(3)? as u64,
+            id,
+            path,
+            name,
+            kind,
+            mime: mime_for_ext(&ext).to_string(),
+            size: r.get::<_, i64>(5)? as u64,
             mtime,
-            origin_label: r.get(5)?,
-            snippet: r.get(6)?,
+            origin_label,
+            origin,
+            match_info,
+            thumb,
+            snippet,
             score,
         })
     })?;
@@ -431,21 +580,37 @@ pub fn search(conn: &Connection, q: &ParsedQuery, limit: usize) -> Result<Vec<Hi
         tri_vals.push((limit as i64).into());
         let tri_lim = tri_vals.len();
         let sql_tri = format!(
-            "SELECT f.path, f.name, f.kind, f.size, f.mtime, f.origin_label, substr(f.body, 1, 120)
+            "SELECT f.id, f.path, f.name, f.ext, f.kind, f.size, f.mtime, f.origin_label, f.origin_url, substr(f.body, 1, 160)
              FROM files_tri JOIN files f ON f.id = files_tri.rowid
              WHERE files_tri MATCH ?{tri_idx} AND {where_sql}
              ORDER BY f.mtime DESC LIMIT ?{tri_lim}"
         );
         if let Ok(mut s2) = conn.prepare(&sql_tri) {
             if let Ok(rows2) = s2.query_map(rusqlite::params_from_iter(tri_vals.iter()), |r| {
+                let id: i64 = r.get(0)?;
+                let path: String = r.get(1)?;
+                let name: String = r.get(2)?;
+                let ext: String = r.get(3)?;
+                let kind: String = r.get(4)?;
+                let origin_label: String = r.get(7)?;
+                let origin_url: String = r.get(8)?;
+                let snippet: String = r.get(9)?;
+                let thumb = cached_thumb(Path::new(&path));
+                let origin = build_origin(&origin_label, &origin_url);
+                let match_info = find_match_info(&name, &snippet, &q.terms);
                 Ok(Hit {
-                    path: r.get(0)?,
-                    name: r.get(1)?,
-                    kind: r.get(2)?,
-                    size: r.get::<_, i64>(3)? as u64,
-                    mtime: r.get(4)?,
-                    origin_label: r.get(5)?,
-                    snippet: r.get(6)?,
+                    id,
+                    path,
+                    name,
+                    kind,
+                    mime: mime_for_ext(&ext).to_string(),
+                    size: r.get::<_, i64>(5)? as u64,
+                    mtime: r.get(6)?,
+                    origin_label,
+                    origin,
+                    match_info,
+                    thumb,
+                    snippet,
                     score: 1.0,
                 })
             }) {
@@ -458,6 +623,26 @@ pub fn search(conn: &Connection, q: &ParsedQuery, limit: usize) -> Result<Vec<Hi
 
     hits.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
     Ok(hits)
+}
+
+pub fn find_duplicates_for(conn: &Connection, target_path: &str) -> Result<Vec<String>> {
+    let target = Path::new(target_path);
+    let Ok(meta) = fs::metadata(target) else {
+        return Ok(Vec::new());
+    };
+    let size = meta.len() as i64;
+    let Some(target_full) = full_hash(target) else {
+        return Ok(Vec::new());
+    };
+    let mut stmt = conn.prepare("SELECT path FROM files WHERE size = ?1 AND path != ?2")?;
+    let rows = stmt.query_map(params![size, target_path], |r| r.get::<_, String>(0))?;
+    let mut out = Vec::new();
+    for p in rows.flatten() {
+        if full_hash(Path::new(&p)).as_deref() == Some(&target_full) {
+            out.push(p);
+        }
+    }
+    Ok(out)
 }
 
 pub fn record_open(conn: &Connection, path: &str) -> Result<()> {

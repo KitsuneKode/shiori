@@ -1,6 +1,8 @@
 mod index;
 mod origin;
 mod query;
+mod serve;
+mod thumb;
 
 use index::{default_db_path, default_roots, find_duplicates, home_dir, index_roots, open_db, record_open, search};
 use query::parse_query;
@@ -110,6 +112,12 @@ fn main() {
                 let _ = std::process::Command::new("xdg-open").arg(path).spawn();
             }
         }
+        "serve" => {
+            if let Err(e) = serve::run_stdio(&db_path) {
+                eprintln!("kura serve error: {e}");
+                std::process::exit(1);
+            }
+        }
         "dups" => {
             let conn = open_db(&db_path).expect("open kura db");
             let dups = find_duplicates(&conn, 64 * 1024).expect("dups failed");
@@ -120,6 +128,7 @@ fn main() {
             eprintln!("  kura index [--hidden] [--ocr] [DIRS...]");
             eprintln!("  kura search <natural-language query>");
             eprintln!("  kura kuwai <query>   (kuwai-ext launcher provider JSON)");
+            eprintln!("  kura serve --stdio   (JSON-lines query & thumbnail server)");
             eprintln!("  kura dups            (exact BLAKE3 duplicates >= 64 KB)");
             eprintln!("  kura open <path>     (log open frecency + xdg-open)");
         }
