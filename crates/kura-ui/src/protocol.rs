@@ -59,6 +59,7 @@ pub enum Message {
     Result { id: u64, chips: Vec<Chip>, hits: Vec<Hit> },
     Thumb { id: u64, hit_id: i64, file: String },
     Dups { id: u64, path: String, paths: Vec<String> },
+    Trashed { path: String, removed: bool },
     Error { message: String },
 }
 
@@ -85,6 +86,11 @@ enum Tagged {
         #[serde(default)]
         paths: Vec<String>,
     },
+    Trashed {
+        path: String,
+        #[serde(default)]
+        removed: bool,
+    },
     Error {
         #[serde(default)]
         message: String,
@@ -108,6 +114,7 @@ pub fn parse_line(line: &str) -> Option<Message> {
             Tagged::Result { id, chips, hits } => Message::Result { id, chips, hits },
             Tagged::Thumb { id, hit_id, file } => Message::Thumb { id, hit_id, file },
             Tagged::Dups { id, path, paths } => Message::Dups { id, path, paths },
+            Tagged::Trashed { path, removed } => Message::Trashed { path, removed },
             Tagged::Error { message } => Message::Error { message },
         });
     }
@@ -122,6 +129,7 @@ pub enum Request<'a> {
     Query { id: u64, text: &'a str, removed: &'a [String], limit: usize },
     Opened { path: &'a str },
     Dups { id: u64, path: &'a str },
+    Trash { path: &'a str },
 }
 
 impl Request<'_> {
@@ -197,5 +205,15 @@ mod tests {
         assert_eq!(o, serde_json::json!({"op":"opened","path":"/a b"}));
         let d: serde_json::Value = serde_json::from_str(Request::Dups { id: 1, path: "/a" }.to_line().trim()).unwrap();
         assert_eq!(d, serde_json::json!({"op":"dups","id":1,"path":"/a"}));
+        let t: serde_json::Value = serde_json::from_str(Request::Trash { path: "/a" }.to_line().trim()).unwrap();
+        assert_eq!(t, serde_json::json!({"op":"trash","path":"/a"}));
+    }
+
+    #[test]
+    fn parses_trash_acknowledgement() {
+        assert_eq!(
+            parse_line(r#"{"op":"trashed","path":"/a","removed":true}"#),
+            Some(Message::Trashed { path: "/a".into(), removed: true })
+        );
     }
 }

@@ -58,23 +58,11 @@ pub fn parent_dir(path: &str) -> String {
     }
 }
 
-pub fn escape_markup(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for c in s.chars() {
-        match c {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&#39;"),
-            c if c.is_control() && c != '\n' && c != '\t' => out.push(' '),
-            c => out.push(c),
-        }
-    }
-    out
+pub fn clean_line(s: &str) -> String {
+    s.chars().map(|c| if c.is_control() { ' ' } else { c }).collect()
 }
 
-pub fn highlight_markup(text: &str, ranges: &[[usize; 2]], open: &str, close: &str) -> String {
+pub fn highlight_ranges(text: &str, ranges: &[[usize; 2]]) -> Vec<std::ops::Range<usize>> {
     let mut spans: Vec<(usize, usize)> = ranges
         .iter()
         .filter_map(|r| {
@@ -84,20 +72,13 @@ pub fn highlight_markup(text: &str, ranges: &[[usize; 2]], open: &str, close: &s
         })
         .collect();
     spans.sort_unstable();
-    let mut out = String::with_capacity(text.len() + spans.len() * (open.len() + close.len()));
-    let mut at = 0;
+    let mut out: Vec<std::ops::Range<usize>> = Vec::with_capacity(spans.len());
     for (s, e) in spans {
-        let s = s.max(at);
-        if s >= e {
-            continue;
+        match out.last_mut() {
+            Some(last) if s <= last.end => last.end = last.end.max(e),
+            _ => out.push(s..e),
         }
-        out.push_str(&escape_markup(&text[at..s]));
-        out.push_str(open);
-        out.push_str(&escape_markup(&text[s..e]));
-        out.push_str(close);
-        at = e;
     }
-    out.push_str(&escape_markup(&text[at..]));
     out
 }
 
@@ -128,25 +109,22 @@ pub fn file_uri(path: &str) -> String {
     out
 }
 
-pub fn kind_icon(kind: &str) -> &'static str {
+pub fn kind_badge(kind: &str) -> &'static str {
     match kind {
-        "pdf" | "document" => "x-office-document-symbolic",
-        "image" | "screenshot" => "image-x-generic-symbolic",
-        "video" => "video-x-generic-symbolic",
-        "audio" => "audio-x-generic-symbolic",
-        "archive" => "package-x-generic-symbolic",
-        "code" => "text-x-script-symbolic",
-        _ => "text-x-generic-symbolic",
+        "pdf" => "PDF",
+        "document" => "DOC",
+        "image" => "IMG",
+        "screenshot" => "SHOT",
+        "video" => "VID",
+        "audio" => "AUD",
+        "archive" => "ZIP",
+        "code" => "CODE",
+        _ => "FILE",
     }
 }
 
-pub fn origin_icon(kind: &str) -> &'static str {
-    match kind {
-        "gmail" => "mail-unread-symbolic",
-        "whatsapp" => "user-available-symbolic",
-        "github" | "web" => "web-browser-symbolic",
-        _ => "folder-symbolic",
-    }
+pub fn is_visual(kind: &str) -> bool {
+    matches!(kind, "image" | "screenshot")
 }
 
 #[cfg(test)]
@@ -189,14 +167,15 @@ mod tests {
     }
 
     #[test]
-    fn highlights_escape_everything_and_skip_bad_ranges() {
+    fn highlights_merge_and_skip_bad_ranges() {
         let text = "<b>invoice & receipt";
-        let m = highlight_markup(text, &[[3, 10], [4, 6], [50, 60]], "<b>", "</b>");
-        assert_eq!(m, "&lt;b&gt;<b>invoice</b> &amp; receipt");
+        assert_eq!(highlight_ranges(text, &[[3, 10], [4, 6], [50, 60]]), vec![3..10]);
+        assert_eq!(highlight_ranges(text, &[[12, 14], [0, 2], [2, 3]]), vec![0..3, 12..14]);
         let uni = "naïve café";
-        let m = highlight_markup(uni, &[[2, 3], [7, 12]], "[", "]");
-        assert_eq!(m, "naïve [café]");
-        assert_eq!(escape_markup("a\u{1}b"), "a b");
+        assert_eq!(highlight_ranges(uni, &[[2, 3], [7, 12]]), vec![7..12]);
+        assert_eq!(clean_line("a\u{1}b\nc"), "a b c");
+        assert_eq!(kind_badge("screenshot"), "SHOT");
+        assert!(is_visual("image") && !is_visual("pdf"));
     }
 
     #[test]

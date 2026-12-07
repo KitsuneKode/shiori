@@ -17,7 +17,13 @@ xattr = "1"
 [workspace]
 members = [".", "crates/kura-ui"]
 
+[profile.dev.package."*"]
+debug = false
+
 [profile.release]
 lto = "thin"
 codegen-units = 4
 strip = true
+
+[patch.crates-io]
+xattr = { path = "vendor/xattr" }

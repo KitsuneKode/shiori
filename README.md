@@ -19,7 +19,7 @@ kura dups               # exact duplicates >= 64 KB
 
 ## kura-ui
 
-`kura-ui` is the visual finder: a GTK4 layer-shell panel over `kura serve --stdio`. It lives in its own crate (`crates/kura-ui`), so the `kura` binary never links GTK.
+`kura-ui` is the visual finder, drawn with [GPUI](https://gpui.rs) (`gpui 0.2.2`, Wayland only, no GTK) over `kura serve --stdio`. It lives in its own crate (`crates/kura-ui`), so the `kura` binary never links a toolkit. Its accent follows kuwai (`~/.local/state/kuwai/look/current/palette.json`), then Omarchy (`~/.config/omarchy/current/theme/colors.toml`), then `#ef7d4a`.
 
 ```sh
 cargo build --release --workspace   # target/release/kura and target/release/kura-ui
@@ -38,8 +38,13 @@ One instance per session (`$XDG_RUNTIME_DIR/kura-ui.sock`); `kura serve` runs on
 | `⌃D` | Find duplicates of the selection |
 | `⌃⌫` | Move to Trash (only after moving the selection; otherwise it deletes a word) |
 | `⌫` at the start | Turn the last filter chip back into text |
+| `+ Type` `+ Source` `+ When` | Add a filter chip; `×` on a chip removes it |
 | `Esc` | Close Quick Look → clear the search → close |
 
-Hyprland blurs the panel with a layer rule on the `kura` namespace (`blur` + `ignorealpha`).
+GPUI 0.2.2 has no layer-shell surface, so `kura-ui` is an `xdg_toplevel` with app id `kura`, a transparent background and its own 16 px corners, and it closes when it loses focus. Give it a Hyprland window rule for class `kura`: float, center, size 880×560, no border, no rounding, no shadow, and optionally `stayfocused` and blur.
+
+A trashed file leaves the index at once (`{"op":"trash","path":…}` on `kura serve`, honoured only when the file is gone from disk).
+
+`vendor/xattr` is `xattr 0.2.3` (pulled in by GPUI's HTTP client) with `ENOATTR` mapped to `ENODATA`, which current `libc` no longer exports for Linux.
 
 With `~/.config/kuwai/providers/kura.json`, type `f pdfs from whatsapp` directly in `kuwai` (`Super+A`).

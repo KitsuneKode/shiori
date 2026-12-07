@@ -13,8 +13,39 @@ pub enum Key {
     Enter,
     Escape,
     Backspace,
+    Delete,
+    Home,
+    End,
     Char(char),
     Other,
+}
+
+impl Key {
+    pub fn from_name(name: &str) -> Key {
+        match name {
+            "up" => Key::Up,
+            "down" => Key::Down,
+            "left" => Key::Left,
+            "right" => Key::Right,
+            "pageup" => Key::PageUp,
+            "pagedown" => Key::PageDown,
+            "tab" => Key::Tab,
+            "space" => Key::Space,
+            "enter" => Key::Enter,
+            "escape" => Key::Escape,
+            "backspace" => Key::Backspace,
+            "delete" => Key::Delete,
+            "home" => Key::Home,
+            "end" => Key::End,
+            _ => {
+                let mut chars = name.chars();
+                match (chars.next(), chars.next()) {
+                    (Some(c), None) => Key::Char(c.to_ascii_lowercase()),
+                    _ => Key::Other,
+                }
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -123,6 +154,18 @@ mod tests {
             navigating: false,
             view: View::List,
         }
+    }
+
+    #[test]
+    fn toolkit_key_names_map_to_keys() {
+        assert_eq!(Key::from_name("enter"), Key::Enter);
+        assert_eq!(Key::from_name("pagedown"), Key::PageDown);
+        assert_eq!(Key::from_name("backspace"), Key::Backspace);
+        assert_eq!(Key::from_name("space"), Key::Space);
+        assert_eq!(Key::from_name("C"), Key::Char('c'));
+        assert_eq!(Key::from_name("é"), Key::Char('é'));
+        assert_eq!(Key::from_name("f12"), Key::Other);
+        assert_eq!(Key::from_name(""), Key::Other);
     }
 
     #[test]

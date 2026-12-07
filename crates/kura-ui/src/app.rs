@@ -1,27 +1,36 @@
-use crate::backend::{Backend, spawn_detached};
-use gtk4::{self as gtk, gdk, gio, glib, graphene, pango, prelude::*};
-use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
+use crate::backend::{Backend, run_quiet, spawn_detached};
+use crate::input::{Field, SearchText};
+use futures::StreamExt;
+use futures::channel::mpsc::UnboundedReceiver;
+use gpui::{
+    AnyElement, App, Application, AssetSource, Bounds, ClickEvent, ClipboardItem, Context, CursorStyle, FocusHandle,
+    FontWeight, HighlightStyle, Hsla, KeyDownEvent, MouseButton, MouseDownEvent, ObjectFit, Pixels, Point,
+    ScrollStrategy, SharedString, StyledText, Subscription, TitlebarOptions, UniformListScrollHandle, Window,
+    WindowBackgroundAppearance, WindowBounds, WindowDecorations, WindowKind, WindowOptions, anchored, deferred, div,
+    img, point, prelude::*, px, relative, rgb, rgba, size, svg, uniform_list,
+};
 use kura_ui::fmt;
 use kura_ui::keys::{Action, Key, KeyCtx, Mods, map_key};
-use kura_ui::launch::find_on_path;
-use kura_ui::protocol::{Hit, Message, Request, parse_line};
+use kura_ui::protocol::{Hit, Message, Request};
 use kura_ui::state::{GRID_COLS, QueryState, Results, View, ViewChoice, auto_view};
-use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, HashSet};
+use kura_ui::theme;
+use std::borrow::Cow;
+use std::collections::HashSet;
 use std::ffi::OsStr;
-use std::path::Path;
-use std::rc::Rc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::path::PathBuf;
+use std::time::Duration;
 
-const CSS: &str = include_str!("style.css");
-const ACCENT: &str = "#a9bcff";
 const LIMIT: usize = 40;
-const PANEL_W: i32 = 880;
-const BODY_H: i32 = 420;
-const LIST_W: i32 = 372;
-const TOP_GAP: i32 = 132;
-const PLACEHOLDER: &str = "Search files, PDFs, screenshots, WhatsApp, Gmail…";
+const WIN_W: f32 = 880.;
+const WIN_H: f32 = 560.;
+const LIST_W: f32 = 372.;
+const ROW_H: f32 = 52.;
+const TILE_H: f32 = 172.;
+const RADIUS: f32 = 16.;
 const FLASH: Duration = Duration::from_millis(1800);
+const SANS: &str = "Geist";
+const MONO: &str = "Geist Mono";
+const PLACEHOLDER: &str = "Search files, PDFs, screenshots, WhatsApp, Gmail…";
 
 const HINTS: [(&str, &str); 8] = [
     ("↵", "Open"),
@@ -42,7 +51,8 @@ const TYPES: [(&str, &str); 6] = [
     ("Video", "video"),
     ("Archive", "archive"),
 ];
-const SOURCES: [(&str, &str); 4] = [("WhatsApp", "whatsapp"), ("Gmail", "gmail"), ("GitHub", "github"), ("Telegram", "telegram")];
+const SOURCES: [(&str, &str); 4] =
+    [("WhatsApp", "whatsapp"), ("Gmail", "gmail"), ("GitHub", "github"), ("Telegram", "telegram")];
 const WHEN: [(&str, &str, &str); 5] = [
     ("Today", "today", "date:today"),
     ("Yesterday", "yesterday", "date:yesterday"),
@@ -51,988 +61,928 @@ const WHEN: [(&str, &str, &str); 5] = [
     ("Last year", "last year", "date:last-year"),
 ];
 
-struct Art {
-    root: gtk::Overlay,
-    base: gtk::Box,
-    icon: gtk::Image,
-    pic: gtk::Picture,
-}
+const ICON_SEARCH: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="#fff" stroke-width="1.5" stroke-linecap="round"><circle cx="7" cy="7" r="4.75"/><path d="M10.5 10.5 14 14"/></svg>"##;
+const ICON_CLOSE: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="#fff" stroke-width="1.6" stroke-linecap="round"><path d="M4.5 4.5l7 7M11.5 4.5l-7 7"/></svg>"##;
+const ICON_PLUS: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="#fff" stroke-width="1.6" stroke-linecap="round"><path d="M8 3.5v9M3.5 8h9"/></svg>"##;
 
-impl Art {
-    fn new(class: &str, w: i32, h: i32, icon_px: i32, fit: gtk::ContentFit) -> Art {
-        let base = gtk::Box::new(gtk::Orientation::Vertical, 0);
-        base.set_size_request(w, h);
-        let icon = gtk::Image::new();
-        icon.set_pixel_size(icon_px);
-        icon.add_css_class("glyph");
-        icon.set_vexpand(true);
-        icon.set_valign(gtk::Align::Center);
-        base.append(&icon);
-        let pic = gtk::Picture::new();
-        pic.set_content_fit(fit);
-        pic.set_can_shrink(true);
-        pic.set_visible(false);
-        let root = gtk::Overlay::new();
-        root.set_child(Some(&base));
-        root.add_overlay(&pic);
-        root.add_css_class(class);
-        root.set_overflow(gtk::Overflow::Hidden);
-        Art { root, base, icon, pic }
+struct Icons;
+
+impl AssetSource for Icons {
+    fn load(&self, path: &str) -> gpui::Result<Option<Cow<'static, [u8]>>> {
+        Ok(match path {
+            "search.svg" => Some(Cow::Borrowed(ICON_SEARCH.as_bytes())),
+            "close.svg" => Some(Cow::Borrowed(ICON_CLOSE.as_bytes())),
+            "plus.svg" => Some(Cow::Borrowed(ICON_PLUS.as_bytes())),
+            _ => None,
+        })
     }
 
-    fn show_icon(&self, name: &str) {
-        self.icon.set_icon_name(Some(name));
-        self.icon.set_visible(true);
-        self.pic.set_visible(false);
-        self.pic.set_paintable(None::<&gdk::Paintable>);
-    }
-
-    fn show(&self, tex: &gdk::Texture) {
-        self.pic.set_paintable(Some(tex));
-        self.pic.set_visible(true);
-        self.icon.set_visible(false);
+    fn list(&self, _: &str) -> gpui::Result<Vec<SharedString>> {
+        Ok(vec!["search.svg".into(), "close.svg".into(), "plus.svg".into()])
     }
 }
 
-struct Tile {
-    root: gtk::Box,
-    art: Art,
+#[derive(Clone, Copy)]
+struct Palette {
+    surface: Hsla,
+    hairline: Hsla,
+    raised: Hsla,
+    raised_hi: Hsla,
+    text: Hsla,
+    dim: Hsla,
+    faint: Hsla,
+    accent: Hsla,
+    accent_wash: Hsla,
+    accent_ring: Hsla,
+    scrim: Hsla,
 }
 
-struct Preview {
-    pane: gtk::ScrolledWindow,
-    content: gtk::Box,
-    placeholder: gtk::Label,
-    art: Art,
-    title: gtk::Label,
-    meta: gtk::Label,
-    origin: gtk::Button,
-    origin_icon: gtk::Image,
-    origin_label: gtk::Label,
-    folder: gtk::Label,
-    snippet: gtk::Label,
-    dups: gtk::Box,
+impl Palette {
+    fn new(accent: u32) -> Palette {
+        let accent: Hsla = rgb(accent).into();
+        Palette {
+            surface: rgba(0x101114f0).into(),
+            hairline: rgba(0xffffff14).into(),
+            raised: rgba(0xffffff0d).into(),
+            raised_hi: rgba(0xffffff17).into(),
+            text: rgb(0xededf0).into(),
+            dim: rgba(0xffffff8c).into(),
+            faint: rgba(0xffffff52).into(),
+            accent,
+            accent_wash: accent.opacity(0.16),
+            accent_ring: accent.opacity(0.55),
+            scrim: rgba(0x000000a6).into(),
+        }
+    }
 }
 
-struct QuickLook {
-    scrim: gtk::Box,
-    card: gtk::Box,
-    art: Art,
-    text_scroll: gtk::ScrolledWindow,
-    text: gtk::Label,
-    title: gtk::Label,
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Menu {
+    Type,
+    Source,
+    When,
 }
 
-struct Widgets {
-    window: gtk::ApplicationWindow,
-    root: gtk::Overlay,
-    panel: gtk::Box,
-    text: gtk::Text,
-    chips: gtk::Box,
-    menus: Vec<gtk::MenuButton>,
-    stack: gtk::Stack,
-    scroller: gtk::ScrolledWindow,
-    list: gtk::Box,
-    grid: gtk::Grid,
-    empty_title: gtk::Label,
-    empty_sub: gtk::Label,
-    preview: Preview,
-    status: gtk::Label,
-    view_hint: gtk::Label,
-    ql: QuickLook,
+impl Menu {
+    fn items(self) -> Vec<(&'static str, String, String)> {
+        match self {
+            Menu::Type => TYPES.iter().map(|(l, k)| (*l, format!("type:{k}"), format!("kind:{k}"))).collect(),
+            Menu::Source => SOURCES.iter().map(|(l, k)| (*l, format!("from:{k}"), format!("origin:{k}"))).collect(),
+            Menu::When => WHEN.iter().map(|(l, r, id)| (*l, r.to_string(), id.to_string())).collect(),
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Menu::Type => "Type",
+            Menu::Source => "Source",
+            Menu::When => "When",
+        }
+    }
 }
 
-pub struct App {
-    w: Widgets,
-    application: gtk::Application,
-    query: RefCell<QueryState>,
-    results: RefCell<Results>,
-    view: Cell<ViewChoice>,
-    navigating: Cell<bool>,
-    quicklook: Cell<bool>,
-    suppress: Cell<bool>,
-    closing: Cell<bool>,
-    backend: RefCell<Option<Backend>>,
-    textures: RefCell<HashMap<String, gdk::Texture>>,
-    tiles: RefCell<Vec<Tile>>,
-    trashed: RefCell<HashSet<String>>,
-    dups: RefCell<Option<(String, Vec<String>)>>,
-    dup_req: Cell<u64>,
-    flash_gen: Cell<u64>,
-    flashing: Cell<bool>,
+pub struct Finder {
+    pub focus: FocusHandle,
+    pub field: Field,
+    query: QueryState,
+    results: Results,
+    view_choice: ViewChoice,
+    navigating: bool,
+    quicklook: bool,
+    menu: Option<(Menu, Point<Pixels>)>,
+    dups: Option<(String, Vec<String>)>,
+    dup_req: u64,
+    trashed: HashSet<String>,
+    flash: Option<SharedString>,
+    flash_gen: u64,
+    backend: Option<Backend>,
+    ready: bool,
+    scroll: UniformListScrollHandle,
+    pal: Palette,
     home: String,
+    closing: bool,
+    was_active: bool,
+    _activation: Option<Subscription>,
 }
 
 fn now() -> i64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
 }
 
-fn char_to_byte(s: &str, pos: i32) -> usize {
-    let pos = pos.max(0) as usize;
-    s.char_indices().nth(pos).map_or(s.len(), |(b, _)| b)
+fn accent() -> u32 {
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let state = std::env::var_os("XDG_STATE_HOME").map(PathBuf::from).filter(|p| p.is_absolute());
+    theme::resolve_accent(home.as_deref(), state.as_deref(), |p| std::fs::read_to_string(p).ok())
 }
 
-fn byte_to_char(s: &str, b: usize) -> i32 {
-    let b = b.min(s.len());
-    s.char_indices().take_while(|(i, _)| *i < b).count() as i32
-}
-
-fn key_of(k: gdk::Key) -> Key {
-    match k {
-        gdk::Key::Up | gdk::Key::KP_Up => Key::Up,
-        gdk::Key::Down | gdk::Key::KP_Down => Key::Down,
-        gdk::Key::Left | gdk::Key::KP_Left => Key::Left,
-        gdk::Key::Right | gdk::Key::KP_Right => Key::Right,
-        gdk::Key::Page_Up | gdk::Key::KP_Page_Up => Key::PageUp,
-        gdk::Key::Page_Down | gdk::Key::KP_Page_Down => Key::PageDown,
-        gdk::Key::Tab | gdk::Key::ISO_Left_Tab | gdk::Key::KP_Tab => Key::Tab,
-        gdk::Key::space | gdk::Key::KP_Space => Key::Space,
-        gdk::Key::Return | gdk::Key::KP_Enter | gdk::Key::ISO_Enter => Key::Enter,
-        gdk::Key::Escape => Key::Escape,
-        gdk::Key::BackSpace => Key::Backspace,
-        other => other.to_lower().to_unicode().map_or(Key::Other, Key::Char),
-    }
-}
-
-fn label(text: &str, class: &str) -> gtk::Label {
-    let l = gtk::Label::new(Some(text));
-    l.add_css_class(class);
-    l.set_xalign(0.0);
-    l
-}
-
-fn inside(widget: &impl IsA<gtk::Widget>, root: &impl IsA<gtk::Widget>, p: &graphene::Point) -> bool {
-    widget.is_visible() && widget.compute_bounds(root).is_some_and(|b| b.contains_point(p))
-}
-
-fn load_css() {
-    let provider = gtk::CssProvider::new();
-    provider.load_from_string(CSS);
-    if let Some(display) = gdk::Display::default() {
-        gtk::style_context_add_provider_for_display(&display, &provider, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION);
-    }
-}
-
-impl App {
-    pub fn build(application: &gtk::Application) -> Rc<App> {
-        load_css();
-        let window = gtk::ApplicationWindow::builder()
-            .application(application)
-            .title("kura")
-            .decorated(false)
-            .build();
-        window.add_css_class("kura-window");
-        let layered = gtk4_layer_shell::is_supported();
-        if layered {
-            window.init_layer_shell();
-            window.set_layer(Layer::Overlay);
-            window.set_namespace(Some("kura"));
-            window.set_keyboard_mode(KeyboardMode::Exclusive);
-            window.set_exclusive_zone(-1);
-            for edge in [Edge::Top, Edge::Bottom, Edge::Left, Edge::Right] {
-                window.set_anchor(edge, true);
+impl Finder {
+    fn new(window: &mut Window, cx: &mut Context<Self>) -> Finder {
+        let focus = cx.focus_handle();
+        window.focus(&focus);
+        let activation = cx.observe_window_activation(window, |this: &mut Finder, window, cx| {
+            if window.is_window_active() {
+                this.was_active = true;
+            } else if this.was_active {
+                this.close(window, cx);
             }
-        } else {
-            window.set_default_size(PANEL_W + 48, BODY_H + 240);
-        }
-
-        let root = gtk::Overlay::new();
-        let panel = gtk::Box::new(gtk::Orientation::Vertical, 0);
-        panel.add_css_class("panel");
-        panel.set_halign(gtk::Align::Center);
-        panel.set_valign(gtk::Align::Start);
-        panel.set_margin_top(if layered { TOP_GAP } else { 24 });
-        panel.set_size_request(PANEL_W, -1);
-        panel.set_overflow(gtk::Overflow::Hidden);
-        root.set_child(Some(&panel));
-
-        let search = gtk::Box::new(gtk::Orientation::Horizontal, 12);
-        search.add_css_class("search");
-        let glass = gtk::Image::from_icon_name("system-search-symbolic");
-        glass.add_css_class("glyph");
-        glass.set_pixel_size(18);
-        let text = gtk::Text::new();
-        text.set_hexpand(true);
-        text.set_placeholder_text(Some(PLACEHOLDER));
-        text.add_css_class("query");
-        let chips = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-        chips.set_valign(gtk::Align::Center);
-        let quick = gtk::Box::new(gtk::Orientation::Horizontal, 4);
-        let menus: Vec<gtk::MenuButton> = ["Type", "Source", "When"]
-            .iter()
-            .map(|name| {
-                let m = gtk::MenuButton::new();
-                m.set_child(Some(&gtk::Label::new(Some(&format!("+ {name}")))));
-                m.add_css_class("quick");
-                m.set_focusable(false);
-                quick.append(&m);
-                m
-            })
-            .collect();
-        quick.set_valign(gtk::Align::Center);
-        search.append(&glass);
-        search.append(&chips);
-        search.append(&text);
-        search.append(&quick);
-        panel.append(&search);
-        panel.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
-
-        let body = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-        body.set_size_request(-1, BODY_H);
-        let scroller = gtk::ScrolledWindow::new();
-        scroller.set_hscrollbar_policy(gtk::PolicyType::Never);
-        scroller.set_size_request(LIST_W, -1);
-        let stack = gtk::Stack::new();
-        stack.set_transition_type(gtk::StackTransitionType::Crossfade);
-        stack.set_transition_duration(120);
-        let list = gtk::Box::new(gtk::Orientation::Vertical, 2);
-        list.add_css_class("list");
-        let grid = gtk::Grid::new();
-        grid.add_css_class("grid");
-        grid.set_row_spacing(10);
-        grid.set_column_spacing(10);
-        grid.set_column_homogeneous(true);
-        let empty = gtk::Box::new(gtk::Orientation::Vertical, 6);
-        empty.set_valign(gtk::Align::Center);
-        empty.add_css_class("empty");
-        let empty_title = label("Searching…", "empty-title");
-        empty_title.set_xalign(0.5);
-        let empty_sub = label("", "empty-sub");
-        empty_sub.set_xalign(0.5);
-        empty_sub.set_wrap(true);
-        empty_sub.set_justify(gtk::Justification::Center);
-        empty.append(&empty_title);
-        empty.append(&empty_sub);
-        stack.add_named(&list, Some("list"));
-        stack.add_named(&grid, Some("grid"));
-        stack.add_named(&empty, Some("empty"));
-        stack.set_visible_child_name("empty");
-        scroller.set_child(Some(&stack));
-        body.append(&scroller);
-
-        let preview = Self::build_preview();
-        body.append(&preview.pane);
-        panel.append(&body);
-        panel.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
-
-        let footer = gtk::Box::new(gtk::Orientation::Horizontal, 14);
-        footer.add_css_class("footer");
-        let status = label("", "status");
-        status.set_hexpand(true);
-        status.set_ellipsize(pango::EllipsizeMode::End);
-        footer.append(&status);
-        let mut view_hint = None;
-        for (cap, what) in HINTS {
-            let pair = gtk::Box::new(gtk::Orientation::Horizontal, 5);
-            let k = gtk::Label::new(Some(cap));
-            k.add_css_class("kbd");
-            let w = gtk::Label::new(Some(what));
-            w.add_css_class("hint");
-            pair.append(&k);
-            pair.append(&w);
-            footer.append(&pair);
-            if cap == "Tab" {
-                view_hint = Some(w);
-            }
-        }
-        panel.append(&footer);
-
-        let ql = Self::build_quicklook();
-        root.add_overlay(&ql.scrim);
-        window.set_child(Some(&root));
-
-        let w = Widgets {
-            window,
-            root,
-            panel,
-            text,
-            chips,
-            menus,
-            stack,
-            scroller,
-            list,
-            grid,
-            empty_title,
-            empty_sub,
-            preview,
-            status,
-            view_hint: view_hint.unwrap_or_else(|| gtk::Label::new(None)),
-            ql,
-        };
-        let app = Rc::new(App {
-            w,
-            application: application.clone(),
-            query: RefCell::new(QueryState::default()),
-            results: RefCell::new(Results::default()),
-            view: Cell::new(ViewChoice::default()),
-            navigating: Cell::new(false),
-            quicklook: Cell::new(false),
-            suppress: Cell::new(false),
-            closing: Cell::new(false),
-            backend: RefCell::new(None),
-            textures: RefCell::new(HashMap::new()),
-            tiles: RefCell::new(Vec::new()),
-            trashed: RefCell::new(HashSet::new()),
-            dups: RefCell::new(None),
-            dup_req: Cell::new(0),
-            flash_gen: Cell::new(0),
-            flashing: Cell::new(false),
+        });
+        window.set_window_title("kura");
+        let mut finder = Finder {
+            focus,
+            field: Field::default(),
+            query: QueryState::default(),
+            results: Results::default(),
+            view_choice: ViewChoice::default(),
+            navigating: false,
+            quicklook: false,
+            menu: None,
+            dups: None,
+            dup_req: 0,
+            trashed: HashSet::new(),
+            flash: None,
+            flash_gen: 0,
+            backend: None,
+            ready: false,
+            scroll: UniformListScrollHandle::new(),
+            pal: Palette::new(accent()),
             home: std::env::var("HOME").unwrap_or_default(),
-        });
-        app.wire();
-        app.start_backend();
-        app.update_preview();
-        app.w.window.present();
-        app.w.text.grab_focus();
-        app.send_query();
-        app
+            closing: false,
+            was_active: false,
+            _activation: Some(activation),
+        };
+        finder.start_backend(cx);
+        finder
     }
 
-    fn build_preview() -> Preview {
-        let pane = gtk::ScrolledWindow::new();
-        pane.set_hscrollbar_policy(gtk::PolicyType::Never);
-        pane.set_hexpand(true);
-        pane.add_css_class("preview");
-        let outer = gtk::Box::new(gtk::Orientation::Vertical, 0);
-        let content = gtk::Box::new(gtk::Orientation::Vertical, 10);
-        content.add_css_class("preview-body");
-        let placeholder = label("", "empty-sub");
-        placeholder.set_xalign(0.5);
-        placeholder.set_vexpand(true);
-        placeholder.set_valign(gtk::Align::Center);
-
-        let art = Art::new("art", -1, 190, 44, gtk::ContentFit::Contain);
-
-        let title = label("", "title");
-        title.set_wrap(true);
-        title.set_wrap_mode(pango::WrapMode::WordChar);
-        title.set_lines(2);
-        title.set_ellipsize(pango::EllipsizeMode::Middle);
-        title.set_selectable(false);
-        let meta = label("", "meta");
-        let origin = gtk::Button::new();
-        origin.add_css_class("origin");
-        origin.set_halign(gtk::Align::Start);
-        origin.set_focusable(false);
-        let ob = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-        let origin_icon = gtk::Image::new();
-        origin_icon.set_pixel_size(13);
-        let origin_label = gtk::Label::new(None);
-        origin_label.set_ellipsize(pango::EllipsizeMode::End);
-        origin_label.set_max_width_chars(36);
-        ob.append(&origin_icon);
-        ob.append(&origin_label);
-        origin.set_child(Some(&ob));
-        let folder = label("", "folder");
-        folder.set_ellipsize(pango::EllipsizeMode::Start);
-        let snippet = label("", "snippet");
-        snippet.set_wrap(true);
-        snippet.set_wrap_mode(pango::WrapMode::WordChar);
-        snippet.set_lines(9);
-        snippet.set_ellipsize(pango::EllipsizeMode::End);
-        snippet.set_use_markup(true);
-        let dups = gtk::Box::new(gtk::Orientation::Vertical, 3);
-        dups.add_css_class("dups");
-
-        content.append(&art.root);
-        content.append(&title);
-        content.append(&meta);
-        content.append(&origin);
-        content.append(&folder);
-        content.append(&snippet);
-        content.append(&dups);
-        outer.append(&content);
-        outer.append(&placeholder);
-        pane.set_child(Some(&outer));
-        Preview { pane, content, placeholder, art, title, meta, origin, origin_icon, origin_label, folder, snippet, dups }
-    }
-
-    fn build_quicklook() -> QuickLook {
-        let scrim = gtk::Box::new(gtk::Orientation::Vertical, 0);
-        scrim.add_css_class("scrim");
-        scrim.set_visible(false);
-        let card = gtk::Box::new(gtk::Orientation::Vertical, 10);
-        card.add_css_class("quicklook");
-        card.set_halign(gtk::Align::Center);
-        card.set_valign(gtk::Align::Center);
-        card.set_vexpand(true);
-        let art = Art::new("ql-art", -1, -1, 96, gtk::ContentFit::Contain);
-        let text = label("", "ql-text");
-        text.set_wrap(true);
-        text.set_wrap_mode(pango::WrapMode::WordChar);
-        text.set_valign(gtk::Align::Start);
-        text.set_selectable(true);
-        let text_scroll = gtk::ScrolledWindow::new();
-        text_scroll.set_child(Some(&text));
-        text_scroll.set_visible(false);
-        art.root.add_overlay(&text_scroll);
-        let title = label("", "ql-title");
-        title.set_ellipsize(pango::EllipsizeMode::Middle);
-        title.set_xalign(0.5);
-        card.append(&art.root);
-        card.append(&title);
-        scrim.append(&card);
-        QuickLook { scrim, card, art, text_scroll, text, title }
-    }
-
-    fn wire(self: &Rc<Self>) {
-        let weak = Rc::downgrade(self);
-        self.w.text.connect_changed(move |t| {
-            let Some(app) = weak.upgrade() else { return };
-            if app.suppress.get() {
-                return;
-            }
-            app.navigating.set(false);
-            app.query.borrow_mut().entry = t.text().to_string();
-            app.send_query();
-        });
-
-        let keys = gtk::EventControllerKey::new();
-        keys.set_propagation_phase(gtk::PropagationPhase::Capture);
-        let weak = Rc::downgrade(self);
-        keys.connect_key_pressed(move |_, key, _, state| {
-            weak.upgrade().map_or(glib::Propagation::Proceed, |app| app.on_key(key, state))
-        });
-        self.w.window.add_controller(keys);
-
-        let click = gtk::GestureClick::new();
-        let weak = Rc::downgrade(self);
-        click.connect_pressed(move |_, _, x, y| {
-            let Some(app) = weak.upgrade() else { return };
-            let p = graphene::Point::new(x as f32, y as f32);
-            if app.quicklook.get() {
-                if !inside(&app.w.ql.card, &app.w.root, &p) {
-                    app.close_quicklook();
-                }
-            } else if !inside(&app.w.panel, &app.w.root, &p) {
-                app.close();
-            }
-        });
-        self.w.root.add_controller(click);
-
-        let weak = Rc::downgrade(self);
-        self.w.window.connect_close_request(move |_| {
-            if let Some(app) = weak.upgrade() {
-                app.close();
-            }
-            glib::Propagation::Stop
-        });
-
-        let weak = Rc::downgrade(self);
-        self.w.preview.origin.connect_clicked(move |b| {
-            let Some(app) = weak.upgrade() else { return };
-            let url = b.tooltip_text().map(|t| t.to_string()).unwrap_or_default();
-            if let Some(url) = fmt::safe_web_url(&url) {
-                spawn_detached(&[OsStr::new("xdg-open"), OsStr::new(url)]);
-                app.close();
-            }
-        });
-
-        let type_items: Vec<(String, String, String)> =
-            TYPES.iter().map(|(l, k)| (l.to_string(), format!("type:{k}"), format!("kind:{k}"))).collect();
-        let source_items: Vec<(String, String, String)> =
-            SOURCES.iter().map(|(l, k)| (l.to_string(), format!("from:{k}"), format!("origin:{k}"))).collect();
-        let when_items: Vec<(String, String, String)> =
-            WHEN.iter().map(|(l, r, id)| (l.to_string(), r.to_string(), id.to_string())).collect();
-        for (menu, items) in self.w.menus.iter().zip([type_items, source_items, when_items]) {
-            let pop = gtk::Popover::new();
-            pop.add_css_class("menu");
-            pop.set_has_arrow(false);
-            let col = gtk::Box::new(gtk::Orientation::Vertical, 2);
-            for (text, raw, id) in items {
-                let b = gtk::Button::with_label(&text);
-                b.add_css_class("flat");
-                b.add_css_class("menu-item");
-                if let Some(l) = b.child().and_downcast::<gtk::Label>() {
-                    l.set_xalign(0.0);
-                }
-                let weak = Rc::downgrade(self);
-                let popw = pop.downgrade();
-                b.connect_clicked(move |_| {
-                    if let Some(p) = popw.upgrade() {
-                        p.popdown();
+    fn start_backend(&mut self, cx: &mut Context<Self>) {
+        match Backend::spawn() {
+            Ok((backend, mut rx)) => {
+                self.backend = Some(backend);
+                cx.spawn(async move |this, cx| {
+                    while let Some(msg) = rx.next().await {
+                        if this.update(cx, |this, cx| this.on_message(msg, cx)).is_err() {
+                            return;
+                        }
                     }
-                    if let Some(app) = weak.upgrade() {
-                        app.add_filter(&raw, &id);
-                    }
-                });
-                col.append(&b);
+                    let _ = this.update(cx, |this, cx| {
+                        this.backend = None;
+                        if !this.closing {
+                            this.set_flash("kura stopped answering", cx);
+                        }
+                    });
+                })
+                .detach();
+                self.send_query();
             }
-            pop.set_child(Some(&col));
-            let weak = Rc::downgrade(self);
-            pop.connect_closed(move |_| {
-                if let Some(app) = weak.upgrade() {
-                    app.w.text.grab_focus();
-                }
-            });
-            menu.set_popover(Some(&pop));
+            Err(_) => self.flash = Some("kura isn't installed".into()),
         }
     }
 
-    fn start_backend(self: &Rc<Self>) {
-        let weak = Rc::downgrade(self);
-        let weak_exit = Rc::downgrade(self);
-        let spawned = Backend::spawn(
-            move |line| {
-                if let (Some(app), Some(msg)) = (weak.upgrade(), parse_line(line)) {
-                    app.on_message(msg);
-                }
-            },
-            move || {
-                if let Some(app) = weak_exit.upgrade()
-                    && !app.closing.get()
-                {
-                    app.backend.borrow_mut().take();
-                    app.show_empty("Index unavailable", "kura serve stopped. Reopen to try again.");
-                }
-            },
-        );
-        match spawned {
-            Ok(b) => *self.backend.borrow_mut() = Some(b),
-            Err(_) => self.show_empty("kura isn't installed", "Put kura next to kura-ui or in ~/.local/bin."),
-        }
+    pub fn accepts_text(&self) -> bool {
+        !self.quicklook && !self.closing
     }
 
-    fn send(&self, req: &Request<'_>) {
-        if let Some(b) = self.backend.borrow().as_ref() {
+    pub fn text_changed(&mut self, cx: &mut Context<Self>) {
+        self.navigating = false;
+        self.menu = None;
+        self.send_query();
+        cx.notify();
+    }
+
+    fn send(&mut self, req: &Request<'_>) {
+        if let Some(b) = self.backend.as_mut() {
             b.send(&req.to_line());
         }
     }
 
-    fn send_query(&self) {
-        let (id, text, removed) = {
-            let mut q = self.query.borrow_mut();
-            let (id, text) = q.begin_query();
-            (id, text, q.removed.clone())
-        };
+    fn send_query(&mut self) {
+        self.query.entry = self.field.text.clone();
+        let (id, text) = self.query.begin_query();
+        let removed = self.query.removed.clone();
         self.send(&Request::Query { id, text: &text, removed: &removed, limit: LIMIT });
     }
 
+    fn load_entry(&mut self, cursor: usize) {
+        self.field.set(self.query.entry.clone(), cursor);
+    }
+
     fn current_view(&self) -> View {
-        let auto = auto_view(self.query.borrow().active_chips());
-        self.view.get().effective(auto)
+        self.view_choice.effective(auto_view(self.query.active_chips()))
     }
 
-    fn set_entry(&self, entry: &str, cursor_bytes: usize) {
-        self.suppress.set(true);
-        self.w.text.set_text(entry);
-        self.w.text.set_position(byte_to_char(entry, cursor_bytes));
-        self.suppress.set(false);
-    }
-
-    fn on_message(self: &Rc<Self>, msg: Message) {
+    fn on_message(&mut self, msg: Message, cx: &mut Context<Self>) {
         match msg {
             Message::Result { id, chips, mut hits } => {
-                if id != self.query.borrow().latest_id() {
+                if id != self.query.latest_id() {
                     return;
                 }
-                let entry = self.w.text.text().to_string();
-                let cursor = char_to_byte(&entry, self.w.text.position());
-                let fold = self.query.borrow_mut().accept_chips(id, &chips, cursor);
-                {
-                    let trashed = self.trashed.borrow();
-                    hits.retain(|h| !trashed.contains(&h.path));
-                }
-                self.results.borrow_mut().replace(id, hits);
+                let cursor = if self.field.marked.is_some() { 0 } else { self.field.cursor() };
+                let fold = self.query.accept_chips(id, &chips, cursor);
+                hits.retain(|h| !self.trashed.contains(&h.path));
+                self.results.replace(id, hits);
                 if let Some(fold) = fold {
-                    self.set_entry(&fold.entry, fold.cursor);
+                    self.field.set(fold.entry, fold.cursor);
                     self.send_query();
                 }
-                self.render_chips();
-                self.render_results();
+                self.scroll_to_selected();
+                cx.notify();
             }
             Message::Thumb { id, hit_id, file } => {
-                let idx = self.results.borrow_mut().set_thumb(id, hit_id, &file);
-                if let Some(idx) = idx {
-                    self.fill_tile(idx, id, file.clone());
-                    if self.results.borrow().selected == idx {
-                        self.update_preview();
-                    }
+                if self.results.set_thumb(id, hit_id, &file).is_some() {
+                    cx.notify();
                 }
             }
             Message::Dups { id, path, paths } => {
-                if id == self.dup_req.get() {
-                    *self.dups.borrow_mut() = Some((path, paths));
-                    self.update_preview();
+                if id == self.dup_req {
+                    self.dups = Some((path, paths));
+                    cx.notify();
                 }
             }
-            Message::Error { .. } => self.flash("That search didn't parse"),
-            Message::Hello { .. } => {}
-        }
-    }
-
-    fn on_key(self: &Rc<Self>, key: gdk::Key, state: gdk::ModifierType) -> glib::Propagation {
-        if self.closing.get() || self.w.menus.iter().any(|m| m.is_active()) {
-            return glib::Propagation::Proceed;
-        }
-        let mods = Mods {
-            ctrl: state.contains(gdk::ModifierType::CONTROL_MASK),
-            shift: state.contains(gdk::ModifierType::SHIFT_MASK),
-            alt: state.contains(gdk::ModifierType::ALT_MASK),
-        };
-        let entry = self.w.text.text();
-        let ctx = KeyCtx {
-            entry_empty: entry.is_empty(),
-            cursor_at_start: self.w.text.position() == 0,
-            entry_has_selection: self.w.text.selection_bounds().is_some(),
-            has_folded: !self.query.borrow().folded.is_empty(),
-            quicklook: self.quicklook.get(),
-            navigating: self.navigating.get(),
-            view: self.current_view(),
-        };
-        let Some(action) = map_key(key_of(key), mods, ctx) else {
-            return glib::Propagation::Proceed;
-        };
-        if action.is_navigation() {
-            self.navigating.set(true);
-        }
-        self.perform(action, ctx.view);
-        glib::Propagation::Stop
-    }
-
-    fn perform(self: &Rc<Self>, action: Action, view: View) {
-        match action {
-            Action::Move(d) => self.select_by(|r| r.step(d)),
-            Action::Page(d) => self.select_by(|r| r.page(d, view)),
-            Action::ToggleView => {
-                let auto = auto_view(self.query.borrow().active_chips());
-                let mut v = self.view.get();
-                v.toggle(auto);
-                self.view.set(v);
-                self.render_results();
+            Message::Error { .. } => self.set_flash("That search didn't parse", cx),
+            Message::Hello { .. } => {
+                self.ready = true;
+                cx.notify();
             }
-            Action::QuickLook => self.open_quicklook(),
-            Action::CloseQuickLook => self.close_quicklook(),
-            Action::Open => self.open_selected(),
-            Action::Reveal => self.reveal(),
-            Action::CopyUri => self.copy(true),
-            Action::CopyPath => self.copy(false),
-            Action::Trash => self.trash(),
-            Action::Dups => self.request_dups(),
-            Action::ClearSearch => {
-                self.query.borrow_mut().clear();
-                self.dups.borrow_mut().take();
-                self.set_entry("", 0);
-                self.navigating.set(false);
-                self.render_chips();
-                self.send_query();
-            }
-            Action::Close => self.close(),
-            Action::Unfold => {
-                let cursor = self.query.borrow_mut().unfold_last();
-                if let Some(cursor) = cursor {
-                    let entry = self.query.borrow().entry.clone();
-                    self.set_entry(&entry, cursor);
-                    self.render_chips();
-                    self.send_query();
-                }
-            }
+            Message::Trashed { .. } => {}
         }
     }
 
-    fn add_filter(self: &Rc<Self>, raw: &str, id: &str) {
-        let cursor = self.query.borrow_mut().add_filter(raw, id);
-        let entry = self.query.borrow().entry.clone();
-        self.set_entry(&entry, cursor);
-        self.render_chips();
-        self.send_query();
-        self.w.text.grab_focus();
-        self.w.text.set_position(byte_to_char(&entry, cursor));
-    }
-
-    fn remove_chip(self: &Rc<Self>, id: &str) {
-        self.query.borrow_mut().remove_chip(id);
-        self.render_chips();
-        self.send_query();
-        self.w.text.grab_focus();
-    }
-
-    fn render_chips(self: &Rc<Self>) {
-        while let Some(c) = self.w.chips.first_child() {
-            self.w.chips.remove(&c);
-        }
-        let chips: Vec<(String, String)> =
-            self.query.borrow().folded.iter().map(|c| (c.id.clone(), c.label.clone())).collect();
-        self.w.text.set_placeholder_text(Some(if chips.is_empty() { PLACEHOLDER } else { "" }));
-        for (id, text) in chips {
-            let chip = gtk::Box::new(gtk::Orientation::Horizontal, 2);
-            chip.add_css_class("chip");
-            let l = gtk::Label::new(Some(&text));
-            let x = gtk::Button::from_icon_name("window-close-symbolic");
-            x.add_css_class("chip-x");
-            x.set_focusable(false);
-            x.set_tooltip_text(Some("Remove filter"));
-            let weak = Rc::downgrade(self);
-            x.connect_clicked(move |_| {
-                if let Some(app) = weak.upgrade() {
-                    app.remove_chip(&id);
+    fn set_flash(&mut self, msg: &str, cx: &mut Context<Self>) {
+        self.flash_gen += 1;
+        let generation = self.flash_gen;
+        self.flash = Some(SharedString::from(msg.to_string()));
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(FLASH).await;
+            let _ = this.update(cx, |this, cx| {
+                if this.flash_gen == generation {
+                    this.flash = None;
+                    cx.notify();
                 }
             });
-            chip.append(&l);
-            chip.append(&x);
-            self.w.chips.append(&chip);
-        }
-    }
-
-    fn show_empty(&self, title: &str, sub: &str) {
-        self.w.empty_title.set_text(title);
-        self.w.empty_sub.set_text(sub);
-        self.w.empty_sub.set_visible(!sub.is_empty());
-        self.w.stack.set_visible_child_name("empty");
-        if !self.flashing.get() {
-            self.w.status.set_text("");
-        }
-    }
-
-    fn status_text(&self) -> String {
-        match self.results.borrow().hits.len() {
-            0 => String::new(),
-            1 => "1 file".into(),
-            n if n >= LIMIT => format!("Top {n} files"),
-            n => format!("{n} files"),
-        }
-    }
-
-    fn flash(self: &Rc<Self>, msg: &str) {
-        let generation = self.flash_gen.get() + 1;
-        self.flash_gen.set(generation);
-        self.flashing.set(true);
-        self.w.status.set_text(msg);
-        self.w.status.add_css_class("flash");
-        let weak = Rc::downgrade(self);
-        glib::timeout_add_local_once(FLASH, move || {
-            if let Some(app) = weak.upgrade()
-                && app.flash_gen.get() == generation
-            {
-                app.flashing.set(false);
-                app.w.status.remove_css_class("flash");
-                app.w.status.set_text(&app.status_text());
-            }
-        });
-    }
-
-    fn render_results(self: &Rc<Self>) {
-        let view = self.current_view();
-        while let Some(c) = self.w.list.first_child() {
-            self.w.list.remove(&c);
-        }
-        while let Some(c) = self.w.grid.first_child() {
-            self.w.grid.remove(&c);
-        }
-        self.w.view_hint.set_text(if view == View::Grid { "List" } else { "Grid" });
-        self.w.preview.pane.set_visible(view == View::List);
-        self.w.scroller.set_hexpand(view == View::Grid);
-
-        let (id, entries): (u64, Vec<(usize, Option<String>)>) = {
-            let res = self.results.borrow();
-            let now = now();
-            let mut tiles = Vec::with_capacity(res.hits.len());
-            for (i, hit) in res.hits.iter().enumerate() {
-                let tile = match view {
-                    View::List => self.list_row(i, hit, now),
-                    View::Grid => self.grid_tile(i, hit),
-                };
-                match view {
-                    View::List => self.w.list.append(&tile.root),
-                    View::Grid => self.w.grid.attach(&tile.root, (i % GRID_COLS) as i32, (i / GRID_COLS) as i32, 1, 1),
-                }
-                tiles.push(tile);
-            }
-            if view == View::Grid {
-                for col in res.hits.len()..GRID_COLS {
-                    self.w.grid.attach(&gtk::Box::new(gtk::Orientation::Vertical, 0), col as i32, 0, 1, 1);
-                }
-            }
-            *self.tiles.borrow_mut() = tiles;
-            (res.id, res.hits.iter().enumerate().map(|(i, h)| (i, h.thumb.clone())).collect())
-        };
-
-        if entries.is_empty() {
-            let blank = self.query.borrow().is_blank();
-            if self.backend.borrow().is_some() {
-                if blank {
-                    self.show_empty("Nothing indexed yet", "Run kura index, then search by name, type, source or date.");
-                } else {
-                    self.show_empty("No matches", "Remove a filter or try fewer words.");
-                }
-            }
-            self.update_preview();
-            return;
-        }
-        self.w.stack.set_visible_child_name(if view == View::Grid { "grid" } else { "list" });
-        if !self.flashing.get() {
-            self.w.status.set_text(&self.status_text());
-        }
-        for (i, thumb) in entries {
-            if let Some(file) = thumb {
-                self.fill_tile(i, id, file);
-            }
-        }
-        self.mark_selected(None);
-        self.update_preview();
-    }
-
-    fn list_row(self: &Rc<Self>, i: usize, hit: &Hit, now: i64) -> Tile {
-        let row = gtk::Box::new(gtk::Orientation::Horizontal, 12);
-        row.add_css_class("row");
-        let art = Art::new("mini", 32, 32, 16, gtk::ContentFit::Cover);
-        art.root.set_valign(gtk::Align::Center);
-        art.show_icon(fmt::kind_icon(&hit.kind));
-
-        let col = gtk::Box::new(gtk::Orientation::Vertical, 2);
-        col.set_hexpand(true);
-        col.set_valign(gtk::Align::Center);
-        let name = label("", "name");
-        name.set_ellipsize(pango::EllipsizeMode::Middle);
-        let ranges: &[[usize; 2]] = if hit.match_info.field == "name" { &hit.match_info.ranges } else { &[] };
-        name.set_markup(&fmt::highlight_markup(&hit.name, ranges, &format!("<span foreground=\"{ACCENT}\" weight=\"600\">"), "</span>"));
-        let folder = fmt::tilde(&fmt::parent_dir(&hit.path), &self.home);
-        let sub_text = match hit.origin.as_ref().map(|o| o.label.as_str()).filter(|l| !l.is_empty()) {
-            Some(o) => format!("{o} · {folder}"),
-            None => folder,
-        };
-        let sub = label(&sub_text, "sub");
-        sub.set_ellipsize(pango::EllipsizeMode::Middle);
-        col.append(&name);
-        col.append(&sub);
-
-        let age = label(&fmt::relative_age(hit.mtime, now), "age");
-        age.set_xalign(1.0);
-        age.set_valign(gtk::Align::Center);
-        row.append(&art.root);
-        row.append(&col);
-        row.append(&age);
-        self.clickable(&row, i);
-        Tile { root: row, art }
-    }
-
-    fn grid_tile(self: &Rc<Self>, i: usize, hit: &Hit) -> Tile {
-        let tile = gtk::Box::new(gtk::Orientation::Vertical, 6);
-        tile.add_css_class("tile");
-        let art = Art::new("tile-art", -1, 128, 28, gtk::ContentFit::Cover);
-        art.show_icon(fmt::kind_icon(&hit.kind));
-        let name = label(&hit.name, "tile-name");
-        name.set_ellipsize(pango::EllipsizeMode::Middle);
-        name.set_xalign(0.5);
-        tile.append(&art.root);
-        tile.append(&name);
-        self.clickable(&tile, i);
-        Tile { root: tile, art }
-    }
-
-    fn clickable(self: &Rc<Self>, widget: &gtk::Box, i: usize) {
-        let click = gtk::GestureClick::new();
-        let weak = Rc::downgrade(self);
-        click.connect_released(move |_, n, _, _| {
-            let Some(app) = weak.upgrade() else { return };
-            app.navigating.set(true);
-            app.select_by(|r| {
-                let moved = r.selected != i;
-                r.selected = i.min(r.hits.len().saturating_sub(1));
-                moved
-            });
-            if n >= 2 {
-                app.open_selected();
-            }
-        });
-        widget.add_controller(click);
-    }
-
-    fn fill_tile(self: &Rc<Self>, idx: usize, id: u64, file: String) {
-        let weak = Rc::downgrade(self);
-        self.load_texture(file, move |tex| {
-            let Some(app) = weak.upgrade() else { return };
-            if app.results.borrow().id != id {
-                return;
-            }
-            if let Some(t) = app.tiles.borrow().get(idx) {
-                t.art.show(tex);
-            }
-        });
-    }
-
-    fn load_texture(self: &Rc<Self>, file: String, then: impl FnOnce(&gdk::Texture) + 'static) {
-        if let Some(tex) = self.textures.borrow().get(&file) {
-            then(tex);
-            return;
-        }
-        let weak = Rc::downgrade(self);
-        glib::spawn_future_local(async move {
-            let path = file.clone();
-            let Ok(Ok(tex)) = gio::spawn_blocking(move || gdk::Texture::from_filename(&path)).await else {
-                return;
-            };
-            if let Some(app) = weak.upgrade() {
-                app.textures.borrow_mut().insert(file, tex.clone());
-                then(&tex);
-            }
-        });
-    }
-
-    fn select_by(self: &Rc<Self>, f: impl FnOnce(&mut Results) -> bool) {
-        let (old, moved) = {
-            let mut r = self.results.borrow_mut();
-            let old = r.selected;
-            (old, f(&mut r))
-        };
-        if moved {
-            self.dups.borrow_mut().take();
-            self.mark_selected(Some(old));
-            self.update_preview();
-            if self.quicklook.get() {
-                self.open_quicklook();
-            }
-        }
-    }
-
-    fn mark_selected(self: &Rc<Self>, old: Option<usize>) {
-        let sel = self.results.borrow().selected;
-        let tiles = self.tiles.borrow();
-        if let Some(t) = old.and_then(|o| tiles.get(o)) {
-            t.root.remove_css_class("selected");
-        }
-        if let Some(t) = tiles.get(sel) {
-            t.root.add_css_class("selected");
-        }
-        drop(tiles);
-        let weak = Rc::downgrade(self);
-        glib::idle_add_local_once(move || {
-            if let Some(app) = weak.upgrade() {
-                app.scroll_to_selected();
-            }
-        });
+        })
+        .detach();
     }
 
     fn scroll_to_selected(&self) {
-        let sel = self.results.borrow().selected;
-        let tiles = self.tiles.borrow();
-        let Some(tile) = tiles.get(sel) else { return };
-        let Some(container) = self.w.stack.visible_child() else { return };
-        let Some(b) = tile.root.compute_bounds(&container) else { return };
-        let adj = self.w.scroller.vadjustment();
-        let (top, bottom) = (b.y() as f64 - 6.0, (b.y() + b.height()) as f64 + 6.0);
-        if top < adj.value() {
-            adj.set_value(top.max(0.0));
-        } else if bottom > adj.value() + adj.page_size() {
-            adj.set_value(bottom - adj.page_size());
+        let row = match self.current_view() {
+            View::List => self.results.selected,
+            View::Grid => self.results.selected / GRID_COLS,
+        };
+        self.scroll.scroll_to_item(row, ScrollStrategy::Center);
+    }
+
+    fn on_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.closing {
+            return;
+        }
+        let ks = &ev.keystroke;
+        let m = ks.modifiers;
+        if m.platform || m.function {
+            return;
+        }
+        let key = Key::from_name(&ks.key);
+        if self.menu.is_some() && key == Key::Escape {
+            self.menu = None;
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
+        let mods = Mods { ctrl: m.control, shift: m.shift, alt: m.alt };
+        let ctx = KeyCtx {
+            entry_empty: self.field.text.is_empty(),
+            cursor_at_start: self.field.cursor() == 0,
+            entry_has_selection: self.field.has_selection(),
+            has_folded: !self.query.folded.is_empty(),
+            quicklook: self.quicklook,
+            navigating: self.navigating,
+            view: self.current_view(),
+        };
+        if self.field.marked.is_none()
+            && let Some(action) = map_key(key, mods, ctx)
+        {
+            if action.is_navigation() {
+                self.navigating = true;
+            }
+            self.menu = None;
+            cx.stop_propagation();
+            self.perform(action, ctx.view, window, cx);
+            return;
+        }
+        if self.quicklook {
+            cx.stop_propagation();
+            return;
+        }
+        if self.edit(key, mods, cx) {
+            cx.stop_propagation();
         }
     }
 
-    fn update_preview(self: &Rc<Self>) {
-        let p = &self.w.preview;
-        let hit = self.results.borrow().current().cloned();
-        let Some(hit) = hit else {
-            p.content.set_visible(false);
-            p.placeholder.set_visible(true);
-            p.placeholder.set_text("");
-            return;
+    fn edit(&mut self, key: Key, mods: Mods, cx: &mut Context<Self>) -> bool {
+        if self.field.marked.is_some() {
+            return false;
+        }
+        let f = &mut self.field;
+        let changed = match (key, mods.ctrl) {
+            (Key::Backspace, word) => f.backspace(word),
+            (Key::Delete, _) => f.delete(),
+            (Key::Left, _) => {
+                f.left(mods.shift);
+                false
+            }
+            (Key::Right, _) => {
+                f.right(mods.shift);
+                false
+            }
+            (Key::Home, _) => {
+                f.home(mods.shift);
+                false
+            }
+            (Key::End, _) => {
+                f.end(mods.shift);
+                false
+            }
+            (Key::Char('a'), true) => {
+                f.select_all();
+                false
+            }
+            (Key::Char('c'), true) => {
+                if let Some(t) = f.selected_text() {
+                    cx.write_to_clipboard(ClipboardItem::new_string(t.to_string()));
+                }
+                false
+            }
+            (Key::Char('x'), true) => match f.selected_text().map(str::to_string) {
+                Some(t) => {
+                    cx.write_to_clipboard(ClipboardItem::new_string(t));
+                    f.replace(None, "");
+                    true
+                }
+                None => false,
+            },
+            (Key::Char('v'), true) => match cx.read_from_clipboard().and_then(|c| c.text()) {
+                Some(t) => {
+                    f.replace(None, &t);
+                    true
+                }
+                None => false,
+            },
+            (Key::Char('u'), true) => {
+                let c = f.cursor();
+                f.sel = 0..c;
+                f.replace(None, "");
+                true
+            }
+            _ => return false,
         };
-        p.content.set_visible(true);
-        p.placeholder.set_visible(false);
-        let open = format!("<span foreground=\"{ACCENT}\" weight=\"600\">");
-        let name_ranges: &[[usize; 2]] = if hit.match_info.field == "name" { &hit.match_info.ranges } else { &[] };
-        p.title.set_markup(&fmt::highlight_markup(&hit.name, name_ranges, &open, "</span>"));
+        if changed {
+            self.text_changed(cx);
+        } else {
+            cx.notify();
+        }
+        true
+    }
 
+    fn perform(&mut self, action: Action, view: View, window: &mut Window, cx: &mut Context<Self>) {
+        match action {
+            Action::Move(d) => self.select_with(|r| r.step(d), cx),
+            Action::Page(d) => self.select_with(|r| r.page(d, view), cx),
+            Action::ToggleView => {
+                let auto = auto_view(self.query.active_chips());
+                self.view_choice.toggle(auto);
+                self.scroll_to_selected();
+                cx.notify();
+            }
+            Action::QuickLook => {
+                if self.results.current().is_some() {
+                    self.quicklook = true;
+                    cx.notify();
+                }
+            }
+            Action::CloseQuickLook => {
+                self.quicklook = false;
+                cx.notify();
+            }
+            Action::Open => self.open_selected(window, cx),
+            Action::Reveal => self.reveal(window, cx),
+            Action::CopyUri => self.copy(true, cx),
+            Action::CopyPath => self.copy(false, cx),
+            Action::Trash => self.trash(cx),
+            Action::Dups => self.request_dups(cx),
+            Action::ClearSearch => {
+                self.query.clear();
+                self.field.set(String::new(), 0);
+                self.dups = None;
+                self.navigating = false;
+                self.send_query();
+                cx.notify();
+            }
+            Action::Close => self.close(window, cx),
+            Action::Unfold => {
+                if let Some(cursor) = self.query.unfold_last() {
+                    self.load_entry(cursor);
+                    self.send_query();
+                    cx.notify();
+                }
+            }
+        }
+    }
+
+    fn select_with(&mut self, f: impl FnOnce(&mut Results) -> bool, cx: &mut Context<Self>) {
+        if f(&mut self.results) {
+            self.scroll_to_selected();
+            cx.notify();
+        }
+    }
+
+    fn select_index(&mut self, i: usize, cx: &mut Context<Self>) {
+        if i < self.results.hits.len() {
+            self.results.selected = i;
+            self.navigating = true;
+            cx.notify();
+        }
+    }
+
+    fn add_filter(&mut self, raw: &str, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.query.entry = self.field.text.clone();
+        let cursor = self.query.add_filter(raw, id);
+        self.load_entry(cursor);
+        self.menu = None;
+        self.navigating = false;
+        self.send_query();
+        window.focus(&self.focus);
+        cx.notify();
+    }
+
+    fn remove_chip(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.query.remove_chip(id);
+        self.send_query();
+        window.focus(&self.focus);
+        cx.notify();
+    }
+
+    fn selected_hit(&self) -> Option<Hit> {
+        self.results.current().cloned()
+    }
+
+    fn open_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(hit) = self.selected_hit() else { return };
+        self.send(&Request::Opened { path: &hit.path });
+        spawn_detached(OsStr::new("xdg-open"), &[OsStr::new(&hit.path)]);
+        self.close(window, cx);
+    }
+
+    fn reveal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(hit) = self.selected_hit() else { return };
+        let uri = fmt::file_uri(&hit.path);
+        let parent = fmt::parent_dir(&hit.path);
+        const SCRIPT: &str = "dbus-send --session --print-reply --dest=org.freedesktop.FileManager1 \
+            /org/freedesktop/FileManager1 org.freedesktop.FileManager1.ShowItems \"array:string:$1\" string: \
+            >/dev/null 2>&1 || exec xdg-open \"$2\"";
+        spawn_detached(
+            OsStr::new("sh"),
+            &[OsStr::new("-c"), OsStr::new(SCRIPT), OsStr::new("sh"), OsStr::new(&uri), OsStr::new(&parent)],
+        );
+        self.close(window, cx);
+    }
+
+    fn copy(&mut self, as_uri: bool, cx: &mut Context<Self>) {
+        let Some(hit) = self.selected_hit() else { return };
+        let payload = if as_uri { fmt::file_uri(&hit.path) } else { hit.path.clone() };
+        let mut args: Vec<&OsStr> = Vec::with_capacity(4);
+        if as_uri {
+            args.extend([OsStr::new("--type"), OsStr::new("text/uri-list")]);
+        }
+        args.extend([OsStr::new("--"), OsStr::new(&payload)]);
+        if !spawn_detached(OsStr::new("wl-copy"), &args) {
+            cx.write_to_clipboard(ClipboardItem::new_string(payload));
+        }
+        self.set_flash(if as_uri { "Copied file" } else { "Copied path" }, cx);
+    }
+
+    fn trash(&mut self, cx: &mut Context<Self>) {
+        let Some(hit) = self.selected_hit() else { return };
+        let path = hit.path.clone();
+        let task = cx.background_executor().spawn(async move {
+            run_quiet("gio", &[OsStr::new("trash"), OsStr::new("--"), OsStr::new(&path)])
+        });
+        cx.spawn(async move |this, cx| {
+            let ok = task.await;
+            let _ = this.update(cx, |this, cx| {
+                if ok {
+                    this.trashed.insert(hit.path.clone());
+                    this.send(&Request::Trash { path: &hit.path });
+                    this.results.hits.retain(|h| h.path != hit.path);
+                    this.results.selected = this.results.selected.min(this.results.hits.len().saturating_sub(1));
+                    this.set_flash(&format!("Moved {} to Trash", fmt::clean_line(&hit.name)), cx);
+                    this.send_query();
+                } else {
+                    this.set_flash(&format!("Couldn't move {} to Trash", fmt::clean_line(&hit.name)), cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn request_dups(&mut self, cx: &mut Context<Self>) {
+        let Some(hit) = self.selected_hit() else { return };
+        self.dup_req += 1;
+        let id = self.dup_req;
+        self.send(&Request::Dups { id, path: &hit.path });
+        self.set_flash("Looking for copies…", cx);
+    }
+
+    fn open_origin(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let url = self
+            .results
+            .current()
+            .and_then(|h| h.origin.as_ref())
+            .and_then(|o| o.url.as_deref())
+            .and_then(fmt::safe_web_url)
+            .map(str::to_string);
+        if let Some(url) = url {
+            spawn_detached(OsStr::new("xdg-open"), &[OsStr::new(&url)]);
+            self.close(window, cx);
+        }
+    }
+
+    pub fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.closing {
+            return;
+        }
+        self.closing = true;
+        crate::release_socket();
+        window.remove_window();
+        let backend = self.backend.take();
+        cx.spawn(async move |_, cx| {
+            if let Some(b) = backend {
+                cx.background_executor().spawn(async move { b.shutdown() }).await;
+            }
+            let _ = cx.update(|cx| cx.quit());
+        })
+        .detach();
+    }
+
+    fn highlighted(&self, text: &str, ranges: &[[usize; 2]]) -> StyledText {
+        let style = HighlightStyle {
+            color: Some(self.pal.accent),
+            font_weight: Some(FontWeight::SEMIBOLD),
+            ..Default::default()
+        };
+        let text = fmt::clean_line(text);
+        let spans = fmt::highlight_ranges(&text, ranges);
+        StyledText::new(text).with_highlights(spans.into_iter().map(|r| (r, style)))
+    }
+
+    fn name_ranges(hit: &Hit) -> &[[usize; 2]] {
+        if hit.match_info.field == "name" { &hit.match_info.ranges } else { &[] }
+    }
+
+    fn badge(&self, kind: &str, side: f32) -> AnyElement {
+        div()
+            .flex_none()
+            .size(px(side))
+            .rounded(px(side * 0.24))
+            .bg(self.pal.raised)
+            .border_1()
+            .border_color(self.pal.hairline)
+            .flex()
+            .items_center()
+            .justify_center()
+            .font_family(MONO)
+            .text_size(px((side * 0.26).max(8.5)))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(self.pal.dim)
+            .child(fmt::kind_badge(kind))
+            .into_any_element()
+    }
+
+    fn art(&self, hit: &Hit, side: f32, full: bool) -> AnyElement {
+        let source: Option<PathBuf> = if full && fmt::is_visual(&hit.kind) {
+            Some(PathBuf::from(&hit.path))
+        } else {
+            hit.thumb.as_ref().map(PathBuf::from)
+        };
+        let Some(source) = source else { return self.badge(&hit.kind, side) };
+        let kind = hit.kind.clone();
+        let pal = self.pal;
+        img(source)
+            .size_full()
+            .object_fit(if full { ObjectFit::Contain } else { ObjectFit::Cover })
+            .with_fallback(move || fallback_badge(pal, &kind, side))
+            .into_any_element()
+    }
+
+    fn render_search(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let pal = self.pal;
+        let chips: Vec<(String, String)> =
+            self.query.folded.iter().map(|c| (c.id.clone(), fmt::clean_line(&c.label))).collect();
+        let placeholder = if chips.is_empty() { PLACEHOLDER } else { "" };
+        let count = match self.results.hits.len() {
+            0 => String::new(),
+            1 => "1 file".into(),
+            n if n >= LIMIT => format!("top {n}"),
+            n => format!("{n} files"),
+        };
+        div()
+            .flex_none()
+            .h(px(58.))
+            .px(px(18.))
+            .flex()
+            .items_center()
+            .gap(px(10.))
+            .child(svg().path("search.svg").size(px(17.)).flex_none().text_color(pal.dim))
+            .children(chips.into_iter().map(|(id, label)| {
+                let remove = id.clone();
+                div()
+                    .id(SharedString::from(format!("chip-{id}")))
+                    .flex_none()
+                    .h(px(26.))
+                    .pl(px(10.))
+                    .pr(px(4.))
+                    .rounded(px(8.))
+                    .bg(pal.raised_hi)
+                    .border_1()
+                    .border_color(pal.hairline)
+                    .flex()
+                    .items_center()
+                    .gap(px(4.))
+                    .text_size(px(12.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .child(label)
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("chip-x-{id}")))
+                            .size(px(18.))
+                            .rounded(px(5.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .hover(|s| s.bg(pal.raised_hi))
+                            .child(svg().path("close.svg").size(px(11.)).text_color(pal.dim))
+                            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                                this.remove_chip(&remove, window, cx);
+                            })),
+                    )
+            }))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(40.))
+                    .cursor(CursorStyle::IBeam)
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, ev: &MouseDownEvent, window, cx| {
+                            let at = this.field.index_for_point(ev.position);
+                            if ev.modifiers.shift {
+                                this.field.select_to(at);
+                            } else {
+                                this.field.move_to(at);
+                            }
+                            this.navigating = false;
+                            window.focus(&this.focus);
+                            cx.notify();
+                        }),
+                    )
+                    .text_size(px(16.5))
+                    .line_height(px(24.))
+                    .overflow_hidden()
+                    .child(SearchText {
+                        view: cx.entity(),
+                        placeholder: placeholder.into(),
+                        text_color: pal.text,
+                        placeholder_color: pal.faint,
+                        caret: pal.accent,
+                        selection: pal.accent.opacity(0.32),
+                    }),
+            )
+            .child(div().flex_none().font_family(MONO).text_size(px(11.5)).text_color(pal.faint).child(count))
+    }
+
+    fn render_filters(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let pal = self.pal;
+        let live: Vec<String> = self.query.live.iter().map(|c| fmt::clean_line(&c.label)).collect();
+        let open = self.menu.map(|(m, _)| m);
+        div()
+            .flex_none()
+            .h(px(36.))
+            .px(px(16.))
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .children([Menu::Type, Menu::Source, Menu::When].into_iter().map(|menu| {
+                let active = open == Some(menu);
+                div()
+                    .id(SharedString::from(format!("add-{}", menu.label())))
+                    .h(px(24.))
+                    .px(px(9.))
+                    .rounded(px(12.))
+                    .border_1()
+                    .border_color(if active { pal.accent_ring } else { pal.hairline })
+                    .when(active, |d| d.bg(pal.accent_wash))
+                    .flex()
+                    .items_center()
+                    .gap(px(5.))
+                    .text_size(px(12.))
+                    .text_color(if active { pal.text } else { pal.dim })
+                    .cursor_pointer()
+                    .hover(|s| s.bg(pal.raised).text_color(pal.text))
+                    .child(svg().path("plus.svg").size(px(10.)).text_color(pal.dim))
+                    .child(menu.label())
+                    .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
+                        this.menu = match this.menu {
+                            Some((m, _)) if m == menu => None,
+                            _ => Some((menu, ev.position() + point(px(-8.), px(14.)))),
+                        };
+                        cx.stop_propagation();
+                        cx.notify();
+                    }))
+            }))
+            .when(!live.is_empty(), |d| d.child(div().w(px(1.)).h(px(14.)).mx(px(4.)).bg(pal.hairline)))
+            .children(live.into_iter().map(|label| {
+                div()
+                    .h(px(24.))
+                    .px(px(9.))
+                    .rounded(px(12.))
+                    .border_1()
+                    .border_color(pal.hairline)
+                    .border_dashed()
+                    .flex()
+                    .items_center()
+                    .text_size(px(12.))
+                    .text_color(pal.dim)
+                    .child(label)
+            }))
+    }
+
+    fn render_list(&self, cx: &mut Context<Self>) -> AnyElement {
+        let count = self.results.hits.len();
+        uniform_list(
+            "results",
+            count,
+            cx.processor(|this: &mut Finder, range: std::ops::Range<usize>, _window, cx| {
+                let now = now();
+                range.map(|i| this.render_row(i, now, cx)).collect::<Vec<_>>()
+            }),
+        )
+        .track_scroll(self.scroll.clone())
+        .size_full()
+        .py(px(6.))
+        .into_any_element()
+    }
+
+    fn render_row(&self, i: usize, now: i64, cx: &mut Context<Self>) -> AnyElement {
+        let pal = self.pal;
+        let hit = &self.results.hits[i];
+        let selected = i == self.results.selected;
+        let folder = fmt::clean_line(&fmt::tilde(&fmt::parent_dir(&hit.path), &self.home));
+        let age = fmt::relative_age(hit.mtime, now);
+        div()
+            .id(("row", i))
+            .h(px(ROW_H))
+            .px(px(8.))
+            .child(
+                div()
+                    .size_full()
+                    .px(px(8.))
+                    .rounded(px(10.))
+                    .border_1()
+                    .border_color(if selected { pal.accent_ring } else { gpui::transparent_black() })
+                    .when(selected, |d| d.bg(pal.accent_wash))
+                    .when(!selected, |d| d.hover(|s| s.bg(pal.raised)))
+                    .flex()
+                    .items_center()
+                    .gap(px(11.))
+                    .child(div().flex_none().size(px(34.)).rounded(px(8.)).overflow_hidden().child(self.art(hit, 34., false)))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(1.))
+                            .child(
+                                div()
+                                    .text_size(px(13.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(pal.text)
+                                    .whitespace_nowrap()
+                                    .overflow_hidden()
+                                    .text_ellipsis()
+                                    .child(self.highlighted(&hit.name, Self::name_ranges(hit))),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .gap(px(8.))
+                                    .font_family(MONO)
+                                    .text_size(px(11.))
+                                    .text_color(pal.faint)
+                                    .whitespace_nowrap()
+                                    .child(div().flex_1().min_w_0().overflow_hidden().text_ellipsis().child(folder))
+                                    .when(!age.is_empty(), |d| d.child(div().flex_none().child(age))),
+                            ),
+                    ),
+            )
+            .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
+                if ev.click_count() >= 2 {
+                    this.select_index(i, cx);
+                    this.open_selected(window, cx);
+                } else {
+                    this.select_index(i, cx);
+                }
+            }))
+            .into_any_element()
+    }
+
+    fn render_grid(&self, cx: &mut Context<Self>) -> AnyElement {
+        let rows = self.results.hits.len().div_ceil(GRID_COLS);
+        uniform_list(
+            "grid",
+            rows,
+            cx.processor(|this: &mut Finder, range: std::ops::Range<usize>, _window, cx| {
+                range.map(|r| this.render_grid_row(r, cx)).collect::<Vec<_>>()
+            }),
+        )
+        .track_scroll(self.scroll.clone())
+        .size_full()
+        .px(px(13.))
+        .py(px(8.))
+        .into_any_element()
+    }
+
+    fn render_grid_row(&self, row: usize, cx: &mut Context<Self>) -> AnyElement {
+        let pal = self.pal;
+        let start = row * GRID_COLS;
+        let end = (start + GRID_COLS).min(self.results.hits.len());
+        div()
+            .h(px(TILE_H))
+            .w_full()
+            .flex()
+            .children((start..end).map(|i| {
+                let hit = &self.results.hits[i];
+                let selected = i == self.results.selected;
+                div().flex_none().w(relative(1. / GRID_COLS as f32)).h_full().p(px(5.)).child(
+                    div()
+                        .id(("tile", i))
+                        .size_full()
+                        .p(px(5.))
+                        .rounded(px(12.))
+                        .border_1()
+                        .border_color(if selected { pal.accent_ring } else { pal.hairline })
+                        .bg(if selected { pal.accent_wash } else { pal.raised })
+                        .when(!selected, |d| d.hover(|s| s.bg(pal.raised_hi)))
+                        .flex()
+                        .flex_col()
+                        .gap(px(5.))
+                        .child(
+                            div()
+                                .relative()
+                                .flex_1()
+                                .min_h_0()
+                                .rounded(px(8.))
+                                .overflow_hidden()
+                                .bg(rgba(0x00000040))
+                                .child(
+                                    div()
+                                        .absolute()
+                                        .inset_0()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .child(self.art(hit, 44., false)),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .px(px(3.))
+                                .text_size(px(11.5))
+                                .text_color(if selected { pal.text } else { pal.dim })
+                                .whitespace_nowrap()
+                                .overflow_hidden()
+                                .text_ellipsis()
+                                .child(self.highlighted(&hit.name, Self::name_ranges(hit))),
+                        )
+                        .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
+                            this.select_index(i, cx);
+                            if ev.click_count() >= 2 {
+                                this.open_selected(window, cx);
+                            }
+                        })),
+                )
+            }))
+            .into_any_element()
+    }
+
+    fn render_preview(&self, cx: &mut Context<Self>) -> AnyElement {
+        let pal = self.pal;
+        let Some(hit) = self.results.current() else {
+            return div().flex_1().into_any_element();
+        };
         let mut meta = Vec::with_capacity(3);
         if !hit.kind.is_empty() && hit.kind != "other" {
             meta.push(hit.kind.to_uppercase());
@@ -1042,219 +992,437 @@ impl App {
         if !age.is_empty() {
             meta.push(age);
         }
-        p.meta.set_text(&meta.join("  ·  "));
-
-        match hit.origin.as_ref().filter(|o| !o.label.is_empty()) {
-            Some(o) => {
-                p.origin.set_visible(true);
-                p.origin_icon.set_icon_name(Some(fmt::origin_icon(&o.kind)));
-                p.origin_label.set_text(&o.label);
-                let url = o.url.as_deref().and_then(fmt::safe_web_url);
-                p.origin.set_tooltip_text(url);
-                p.origin.set_sensitive(url.is_some());
-                if url.is_some() {
-                    p.origin.add_css_class("link");
-                } else {
-                    p.origin.remove_css_class("link");
-                }
-            }
-            None => p.origin.set_visible(false),
-        }
-        p.folder.set_text(&fmt::tilde(&fmt::parent_dir(&hit.path), &self.home));
-
+        let origin = hit.origin.as_ref().filter(|o| !o.label.is_empty());
+        let linked = origin.and_then(|o| o.url.as_deref()).and_then(fmt::safe_web_url).is_some();
         let snippet = hit.snippet.trim();
-        p.snippet.set_visible(!snippet.is_empty());
-        if !snippet.is_empty() {
-            let ranges: &[[usize; 2]] = if hit.match_info.field == "body" { &hit.match_info.ranges } else { &[] };
-            let markup = if snippet.len() == hit.snippet.len() {
-                fmt::highlight_markup(&hit.snippet, ranges, &open, "</span>")
-            } else {
-                fmt::escape_markup(snippet)
-            };
-            p.snippet.set_markup(&markup);
-        }
+        let body_ranges: &[[usize; 2]] =
+            if hit.match_info.field == "body" && snippet.len() == hit.snippet.len() { &hit.match_info.ranges } else { &[] };
+        let dups = self.dups.as_ref().filter(|(p, _)| *p == hit.path).map(|(_, paths)| {
+            paths.iter().filter(|p| **p != hit.path).map(|p| fmt::tilde(p, &self.home)).collect::<Vec<_>>()
+        });
 
-        while let Some(c) = p.dups.first_child() {
-            p.dups.remove(&c);
-        }
-        let dups = self.dups.borrow().clone();
-        match dups.filter(|(path, _)| *path == hit.path) {
-            Some((_, paths)) => {
-                let others: Vec<&String> = paths.iter().filter(|x| **x != hit.path).collect();
-                let head = if others.is_empty() {
-                    "No duplicates".to_string()
-                } else {
-                    format!("{} {}", others.len(), if others.len() == 1 { "copy" } else { "copies" })
+        div()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .p(px(18.))
+            .flex()
+            .flex_col()
+            .gap(px(12.))
+            .child(
+                div()
+                    .flex_none()
+                    .h(px(210.))
+                    .rounded(px(12.))
+                    .overflow_hidden()
+                    .bg(rgba(0x0000004d))
+                    .border_1()
+                    .border_color(pal.hairline)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(self.art(hit, 64., hit.thumb.is_some() || fmt::is_visual(&hit.kind))),
+            )
+            .child(
+                div()
+                    .text_size(px(15.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(pal.text)
+                    .line_clamp(2)
+                    .child(self.highlighted(&hit.name, Self::name_ranges(hit))),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .flex_wrap()
+                    .child(div().font_family(MONO).text_size(px(11.5)).text_color(pal.dim).child(meta.join("  ·  ")))
+                    .when_some(origin, |d, o| {
+                        d.child(
+                            div()
+                                .id("origin")
+                                .h(px(20.))
+                                .px(px(8.))
+                                .rounded(px(10.))
+                                .border_1()
+                                .border_color(pal.hairline)
+                                .bg(pal.raised)
+                                .flex()
+                                .items_center()
+                                .text_size(px(11.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(pal.dim)
+                                .child(format!("from {}", fmt::clean_line(&o.label)))
+                                .when(linked, |d| {
+                                    d.cursor_pointer()
+                                        .hover(|s| s.text_color(pal.text).border_color(pal.accent_ring))
+                                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                            this.open_origin(window, cx);
+                                        }))
+                                }),
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .font_family(MONO)
+                    .text_size(px(11.5))
+                    .text_color(pal.faint)
+                    .whitespace_nowrap()
+                    .overflow_hidden()
+                    .text_ellipsis()
+                    .child(fmt::clean_line(&fmt::tilde(&fmt::parent_dir(&hit.path), &self.home))),
+            )
+            .when(!snippet.is_empty(), |d| {
+                d.child(
+                    div()
+                        .text_size(px(12.5))
+                        .line_height(px(18.))
+                        .text_color(pal.dim)
+                        .line_clamp(4)
+                        .child(self.highlighted(snippet, body_ranges)),
+                )
+            })
+            .when_some(dups, |d, others| {
+                let head = match others.len() {
+                    0 => "No duplicates".to_string(),
+                    1 => "1 copy".to_string(),
+                    n => format!("{n} copies"),
                 };
-                p.dups.append(&label(&head, "dups-head"));
-                for other in others {
-                    let l = label(&fmt::tilde(other, &self.home), "dup");
-                    l.set_ellipsize(pango::EllipsizeMode::Start);
-                    p.dups.append(&l);
-                }
-                p.dups.set_visible(true);
-            }
-            None => p.dups.set_visible(false),
-        }
-
-        p.art.show_icon(fmt::kind_icon(&hit.kind));
-        if let Some(thumb) = hit.thumb.clone() {
-            let weak = Rc::downgrade(self);
-            let path = hit.path.clone();
-            self.load_texture(thumb, move |tex| {
-                let Some(app) = weak.upgrade() else { return };
-                if app.results.borrow().current().is_some_and(|h| h.path == path) {
-                    app.w.preview.art.show(tex);
-                }
-            });
-        }
+                d.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(3.))
+                        .pt(px(4.))
+                        .child(div().text_size(px(11.5)).font_weight(FontWeight::SEMIBOLD).text_color(pal.text).child(head))
+                        .children(others.into_iter().take(5).map(|p| {
+                            div()
+                                .font_family(MONO)
+                                .text_size(px(11.))
+                                .text_color(pal.faint)
+                                .whitespace_nowrap()
+                                .overflow_hidden()
+                                .text_ellipsis()
+                                .child(fmt::clean_line(&p))
+                        })),
+                )
+            })
+            .into_any_element()
     }
 
-    fn selected_hit(&self) -> Option<Hit> {
-        self.results.borrow().current().cloned()
+    fn render_empty(&self) -> AnyElement {
+        let pal = self.pal;
+        let (title, sub) = if !self.ready && self.backend.is_some() {
+            ("", "")
+        } else if self.query.is_blank() {
+            ("Nothing indexed yet", "Run kura index, then search by name, type, source or date")
+        } else {
+            ("No files match", "Try fewer words, or remove a filter")
+        };
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap(px(6.))
+            .child(div().text_size(px(14.)).font_weight(FontWeight::MEDIUM).text_color(pal.dim).child(title))
+            .child(div().text_size(px(12.)).text_color(pal.faint).child(sub))
+            .into_any_element()
     }
 
-    fn open_quicklook(self: &Rc<Self>) {
-        let Some(hit) = self.selected_hit() else { return };
-        let ql = &self.w.ql;
-        let (w, h) = (self.w.root.width().max(PANEL_W), self.w.root.height().max(BODY_H + 200));
-        ql.art.base.set_size_request((w as f32 * 0.72) as i32, (h as f32 * 0.74) as i32);
-        ql.title.set_text(&hit.name);
-        ql.art.show_icon(fmt::kind_icon(&hit.kind));
-        ql.text_scroll.set_visible(false);
-        let visual = matches!(hit.kind.as_str(), "image" | "screenshot");
-        let source = if visual { Some(hit.path.clone()) } else { hit.thumb.clone() };
-        if let Some(tex) = hit.thumb.as_ref().and_then(|t| self.textures.borrow().get(t).cloned()) {
-            ql.art.show(&tex);
-        } else if source.is_none() && !hit.snippet.trim().is_empty() {
-            ql.text.set_text(hit.snippet.trim());
-            ql.art.icon.set_visible(false);
-            ql.text_scroll.set_visible(true);
-        }
-        if let Some(file) = source {
-            let weak = Rc::downgrade(self);
-            let path = hit.path.clone();
-            glib::spawn_future_local(async move {
-                let f = file.clone();
-                let Ok(Ok(tex)) = gio::spawn_blocking(move || gdk::Texture::from_filename(&f)).await else {
-                    return;
-                };
-                let Some(app) = weak.upgrade() else { return };
-                let still = app.quicklook.get() && app.results.borrow().current().is_some_and(|h| h.path == path);
-                if still {
-                    app.w.ql.art.show(&tex);
-                }
-            });
-        }
-        self.quicklook.set(true);
-        ql.scrim.set_visible(true);
-    }
-
-    fn close_quicklook(&self) {
-        self.quicklook.set(false);
-        self.w.ql.scrim.set_visible(false);
-        self.w.ql.art.show_icon("text-x-generic-symbolic");
-        self.w.text.grab_focus();
-    }
-
-    fn open_selected(self: &Rc<Self>) {
-        let Some(hit) = self.selected_hit() else { return };
-        self.send(&Request::Opened { path: &hit.path });
-        spawn_detached(&[OsStr::new("xdg-open"), OsStr::new(&hit.path)]);
-        self.close();
-    }
-
-    fn reveal(self: &Rc<Self>) {
-        let Some(hit) = self.selected_hit() else { return };
-        let uri = gio::File::for_path(&hit.path).uri().to_string();
-        let parent = fmt::parent_dir(&hit.path);
-        let weak = Rc::downgrade(self);
-        glib::spawn_future_local(async move {
-            let shown = match gio::bus_get_future(gio::BusType::Session).await {
-                Ok(conn) => conn
-                    .call_future(
-                        Some("org.freedesktop.FileManager1"),
-                        "/org/freedesktop/FileManager1",
-                        "org.freedesktop.FileManager1",
-                        "ShowItems",
-                        Some(&(vec![uri], String::new()).to_variant()),
-                        None,
-                        gio::DBusCallFlags::NONE,
-                        1500,
+    fn render_footer(&self) -> impl IntoElement {
+        let pal = self.pal;
+        let view = self.current_view();
+        div()
+            .flex_none()
+            .h(px(34.))
+            .px(px(16.))
+            .border_t_1()
+            .border_color(pal.hairline)
+            .flex()
+            .items_center()
+            .justify_between()
+            .text_size(px(11.))
+            .child(div().flex().items_center().gap(px(12.)).children(HINTS.iter().map(|(k, label)| {
+                let label = if *k == "Tab" && view == View::Grid { "List" } else { label };
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(5.))
+                    .child(
+                        div()
+                            .px(px(5.))
+                            .h(px(17.))
+                            .rounded(px(4.))
+                            .bg(pal.raised)
+                            .flex()
+                            .items_center()
+                            .font_family(MONO)
+                            .text_size(px(10.))
+                            .text_color(pal.dim)
+                            .child(*k),
                     )
-                    .await
-                    .is_ok(),
-                Err(_) => false,
-            };
-            if !shown && !parent.is_empty() {
-                spawn_detached(&[OsStr::new("xdg-open"), OsStr::new(&parent)]);
-            }
-            if let Some(app) = weak.upgrade() {
-                app.close();
-            }
-        });
+                    .child(div().text_color(pal.faint).child(label))
+            })))
+            .when_some(self.flash.clone(), |d, msg| d.child(div().text_color(pal.text).child(msg)))
     }
 
-    fn copy(self: &Rc<Self>, as_uri: bool) {
-        let Some(hit) = self.selected_hit() else { return };
-        let payload = if as_uri { gio::File::for_path(&hit.path).uri().to_string() } else { hit.path.clone() };
-        let wl = find_on_path("wl-copy", std::env::var_os("PATH").as_deref(), Path::is_file);
-        let sent = wl.is_some_and(|wl| {
-            let mut argv: Vec<&OsStr> = vec![wl.as_os_str()];
-            if as_uri {
-                argv.extend([OsStr::new("--type"), OsStr::new("text/uri-list")]);
-            }
-            argv.extend([OsStr::new("--"), OsStr::new(&payload)]);
-            spawn_detached(&argv)
-        });
-        if !sent {
-            let clipboard = self.w.window.clipboard();
-            if as_uri {
-                let bytes = glib::Bytes::from(format!("{payload}\r\n").as_bytes());
-                clipboard.set_content(Some(&gdk::ContentProvider::for_bytes("text/uri-list", &bytes))).ok();
-            } else {
-                clipboard.set_text(&payload);
-            }
-        }
-        self.flash(if as_uri { "Copied file" } else { "Copied path" });
+    fn render_menu(&self, menu: Menu, at: Point<Pixels>, cx: &mut Context<Self>) -> AnyElement {
+        let pal = self.pal;
+        deferred(
+            anchored().position(at).child(
+                div()
+                    .id("menu")
+                    .occlude()
+                    .min_w(px(168.))
+                    .p(px(5.))
+                    .rounded(px(12.))
+                    .bg(rgb(0x1b1c20))
+                    .border_1()
+                    .border_color(pal.hairline)
+                    .shadow_lg()
+                    .flex()
+                    .flex_col()
+                    .gap(px(1.))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .children(menu.items().into_iter().map(|(label, raw, id)| {
+                        div()
+                            .id(SharedString::from(format!("menu-{id}")))
+                            .h(px(28.))
+                            .px(px(10.))
+                            .rounded(px(7.))
+                            .flex()
+                            .items_center()
+                            .text_size(px(12.5))
+                            .text_color(pal.text)
+                            .cursor_pointer()
+                            .hover(|s| s.bg(pal.accent_wash))
+                            .child(label)
+                            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                                this.add_filter(&raw, &id, window, cx);
+                            }))
+                    })),
+            ),
+        )
+        .with_priority(1)
+        .into_any_element()
     }
 
-    fn trash(self: &Rc<Self>) {
-        let Some(hit) = self.selected_hit() else { return };
-        let weak = Rc::downgrade(self);
-        glib::spawn_future_local(async move {
-            let done = gio::File::for_path(&hit.path).trash_future(glib::Priority::DEFAULT).await;
-            let Some(app) = weak.upgrade() else { return };
-            match done {
-                Ok(()) => {
-                    app.trashed.borrow_mut().insert(hit.path.clone());
-                    app.flash(&format!("Moved {} to Trash", hit.name));
-                    app.send_query();
-                }
-                Err(_) => app.flash(&format!("Couldn't move {} to Trash", hit.name)),
-            }
-        });
+    fn render_quicklook(&self, cx: &mut Context<Self>) -> AnyElement {
+        let pal = self.pal;
+        let Some(hit) = self.results.current() else { return div().into_any_element() };
+        let has_art = hit.thumb.is_some() || fmt::is_visual(&hit.kind);
+        let snippet = hit.snippet.trim();
+        div()
+            .id("quicklook")
+            .absolute()
+            .inset_0()
+            .bg(pal.scrim)
+            .flex()
+            .items_center()
+            .justify_center()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _: &MouseDownEvent, _, cx| {
+                    this.quicklook = false;
+                    cx.notify();
+                }),
+            )
+            .child(
+                div()
+                    .w(px(WIN_W * 0.78))
+                    .h(px(WIN_H * 0.82))
+                    .p(px(14.))
+                    .rounded(px(14.))
+                    .bg(rgb(0x16171b))
+                    .border_1()
+                    .border_color(pal.hairline)
+                    .shadow_lg()
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_h_0()
+                            .rounded(px(10.))
+                            .overflow_hidden()
+                            .bg(rgba(0x00000066))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .map(|d| {
+                                if has_art {
+                                    d.child(self.art(hit, 96., true))
+                                } else if !snippet.is_empty() {
+                                    d.items_start().justify_start().p(px(16.)).child(
+                                        div()
+                                            .font_family(MONO)
+                                            .text_size(px(12.5))
+                                            .line_height(px(19.))
+                                            .text_color(pal.dim)
+                                            .child(snippet.chars().filter(|c| !c.is_control() || *c == '\n').collect::<String>()),
+                                    )
+                                } else {
+                                    d.child(self.badge(&hit.kind, 96.))
+                                }
+                            }),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(12.))
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .text_size(px(13.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(pal.text)
+                                    .whitespace_nowrap()
+                                    .overflow_hidden()
+                                    .text_ellipsis()
+                                    .child(fmt::clean_line(&hit.name)),
+                            )
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .font_family(MONO)
+                                    .text_size(px(11.))
+                                    .text_color(pal.faint)
+                                    .child(format!("{}  ·  Space to close", fmt::human_size(hit.size))),
+                            ),
+                    ),
+            )
+            .into_any_element()
     }
+}
 
-    fn request_dups(self: &Rc<Self>) {
-        let Some(hit) = self.selected_hit() else { return };
-        let id = self.dup_req.get() + 1;
-        self.dup_req.set(id);
-        self.send(&Request::Dups { id, path: &hit.path });
+fn fallback_badge(pal: Palette, kind: &str, side: f32) -> AnyElement {
+    div()
+        .size_full()
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(
+            div()
+                .size(px(side))
+                .rounded(px(side * 0.24))
+                .bg(pal.raised)
+                .flex()
+                .items_center()
+                .justify_center()
+                .font_family(MONO)
+                .text_size(px((side * 0.26).max(8.5)))
+                .text_color(pal.dim)
+                .child(fmt::kind_badge(kind)),
+        )
+        .into_any_element()
+}
+
+impl gpui::Focusable for Finder {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus.clone()
     }
+}
 
-    pub fn close(self: &Rc<Self>) {
-        if self.closing.replace(true) {
+impl gpui::Render for Finder {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let pal = self.pal;
+        let view = self.current_view();
+        let has_hits = !self.results.hits.is_empty();
+        let body = if !has_hits {
+            self.render_empty()
+        } else if view == View::Grid {
+            div().size_full().child(self.render_grid(cx)).into_any_element()
+        } else {
+            div()
+                .size_full()
+                .flex()
+                .child(
+                    div()
+                        .flex_none()
+                        .w(px(LIST_W))
+                        .h_full()
+                        .border_r_1()
+                        .border_color(pal.hairline)
+                        .child(self.render_list(cx)),
+                )
+                .child(self.render_preview(cx))
+                .into_any_element()
+        };
+        let menu = self.menu.map(|(m, at)| self.render_menu(m, at, cx));
+        let quicklook = self.quicklook.then(|| self.render_quicklook(cx));
+
+        div()
+            .id("kura")
+            .key_context("Kura")
+            .track_focus(&self.focus)
+            .capture_key_down(cx.listener(Self::on_key))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _: &MouseDownEvent, window, cx| {
+                    window.focus(&this.focus);
+                    if this.menu.take().is_some() {
+                        cx.notify();
+                    }
+                }),
+            )
+            .relative()
+            .size_full()
+            .font_family(SANS)
+            .text_size(px(13.5))
+            .text_color(pal.text)
+            .bg(pal.surface)
+            .rounded(px(RADIUS))
+            .border_1()
+            .border_color(pal.hairline)
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            .child(self.render_search(cx))
+            .child(self.render_filters(cx))
+            .child(div().flex_none().h(px(1.)).bg(pal.hairline))
+            .child(div().flex_1().min_h_0().child(body))
+            .child(self.render_footer())
+            .children(menu)
+            .children(quicklook)
+    }
+}
+
+pub fn run(mut toggles: UnboundedReceiver<()>) {
+    Application::new().with_assets(Icons).run(move |cx: &mut App| {
+        let bounds = Bounds::centered(None, size(px(WIN_W), px(WIN_H)), cx);
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            titlebar: Some(TitlebarOptions { title: Some("kura".into()), appears_transparent: true, traffic_light_position: None }),
+            focus: true,
+            show: true,
+            kind: WindowKind::PopUp,
+            is_movable: false,
+            is_resizable: false,
+            is_minimizable: false,
+            window_background: WindowBackgroundAppearance::Transparent,
+            app_id: Some("kura".into()),
+            window_min_size: Some(size(px(WIN_W), px(WIN_H))),
+            window_decorations: Some(WindowDecorations::Client),
+            ..Default::default()
+        };
+        let Ok(handle) = cx.open_window(options, |window, cx| cx.new(|cx| Finder::new(window, cx))) else {
+            cx.quit();
             return;
-        }
-        self.w.window.set_visible(false);
-        let backend = self.backend.borrow_mut().take();
-        let application = self.application.clone();
-        glib::spawn_future_local(async move {
-            if let Some(b) = backend {
-                b.shutdown().await;
+        };
+        cx.activate(true);
+        cx.spawn(async move |cx| {
+            if toggles.next().await.is_some() {
+                let _ = handle.update(cx, |finder, window, cx| finder.close(window, cx));
             }
-            application.quit();
-        });
-    }
+        })
+        .detach();
+    });
 }

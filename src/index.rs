@@ -353,6 +353,8 @@ fn origin_kind_for(label: &str, url: &str) -> &'static str {
         "whatsapp"
     } else if low.contains("github") || u.contains("github.com") {
         "github"
+    } else if u.starts_with("local://screenshot") {
+        "screenshot"
     } else if !url.is_empty() {
         "web"
     } else {
@@ -638,6 +640,30 @@ pub fn find_duplicates_for(conn: &Connection, target_path: &str) -> Result<Vec<S
     Ok(out)
 }
 
+pub fn remove_path(conn: &Connection, path: &str) -> Result<bool> {
+    let row: Option<(i64, String, String, String)> = conn
+        .query_row(
+            "SELECT id, name, origin_label, body FROM files WHERE path = ?1",
+            params![path],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .ok();
+    let Some((id, name, origin_label, body)) = row else {
+        return Ok(false);
+    };
+    let ptoks = path_tokens(Path::new(path));
+    let _ = conn.execute(
+        "INSERT INTO files_fts (files_fts, rowid, name, path_tokens, origin_label, body) VALUES ('delete', ?1, ?2, ?3, ?4, ?5)",
+        params![id, name, ptoks, origin_label, body],
+    );
+    let _ = conn.execute(
+        "INSERT INTO files_tri (files_tri, rowid, name) VALUES ('delete', ?1, ?2)",
+        params![id, name],
+    );
+    conn.execute("DELETE FROM files WHERE id = ?1", params![id])?;
+    Ok(true)
+}
+
 pub fn record_open(conn: &Connection, path: &str) -> Result<()> {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -736,6 +762,29 @@ mod tests {
         assert_eq!(dups.len(), 1);
         assert_eq!(dups[0].paths.len(), 2);
 
+        let gone = f1.to_string_lossy().to_string();
+        assert!(remove_path(&conn, &gone).unwrap());
+        assert!(!remove_path(&conn, &gone).unwrap());
+        assert!(search(&conn, &parse_query("invoice"), 10).unwrap().iter().all(|h| h.path != gone));
+        assert_eq!(search(&conn, &parse_query("invoice"), 10).unwrap().len(), 1);
+        let fts_left: i64 = conn
+            .query_row("SELECT count(*) FROM files_fts WHERE files_fts MATCH 'whatsapp'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(fts_left, 0);
+
         let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod origin_kind_tests {
+    use super::*;
+
+    #[test]
+    fn screenshots_are_their_own_origin_kind() {
+        assert_eq!(origin_kind_for("Screenshot", "local://screenshot"), "screenshot");
+        assert_eq!(origin_kind_for("WhatsApp", "folder://whatsapp"), "whatsapp");
+        assert_eq!(origin_kind_for("x.com", "https://x.com/a"), "web");
+        assert_eq!(origin_kind_for("", ""), "folder");
     }
 }

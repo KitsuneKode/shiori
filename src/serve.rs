@@ -1,4 +1,4 @@
-use crate::index::{find_duplicates_for, open_db, record_open, search};
+use crate::index::{find_duplicates_for, open_db, record_open, remove_path, search};
 use crate::query::parse_query_filtered;
 use crate::thumb::{can_thumb, ensure_thumb};
 use serde::Deserialize;
@@ -24,6 +24,9 @@ enum Request {
     },
     Dups {
         id: u64,
+        path: String,
+    },
+    Trash {
         path: String,
     },
 }
@@ -80,7 +83,7 @@ pub fn run_stdio(db_path: &Path) -> io::Result<()> {
         &stdout,
         &serde_json::json!({
             "kura": 1,
-            "caps": ["query", "chips", "thumbs", "opened", "dups"],
+            "caps": ["query", "chips", "thumbs", "opened", "dups", "trash"],
         }),
     );
 
@@ -129,6 +132,10 @@ pub fn run_stdio(db_path: &Path) -> io::Result<()> {
             }
             Request::Opened { path } => {
                 let _ = record_open(&conn, &path);
+            }
+            Request::Trash { path } => {
+                let removed = !Path::new(&path).exists() && remove_path(&conn, &path).unwrap_or(false);
+                write_line(&stdout, &serde_json::json!({ "op": "trashed", "path": path, "removed": removed }));
             }
             Request::Dups { id, path } => {
                 let paths = find_duplicates_for(&conn, &path).unwrap_or_default();
