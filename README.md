@@ -1,6 +1,6 @@
-# kura
+# Shiori (`kura`)
 
-Fast, local-first visual file finder & retrieval engine for Linux (first-party integration with `kuwai` via `kuwai-ext` and compatible with Omarchy / any Wayland desktop).
+Fast, local-first visual file finder & retrieval engine for Linux (built for [`kuwai`](https://github.com/KitsuneKode/kuwai) as **Files (Shiori)** and compatible with Omarchy or any Wayland desktop). Ships both the `kura` / `shiori` CLI engine and the standalone GPUI `kura-ui` / `shiori-ui` panel.
 
 ## Architecture
 - **Engine**: Single Rust binary + SQLite FTS5 + trigram fallback + open-frecency ranking (`~/.local/share/kura/index.db`). Zero resident daemon at idle.
