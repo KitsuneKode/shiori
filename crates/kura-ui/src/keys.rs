@@ -67,6 +67,83 @@ pub struct KeyCtx {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FilterMenu {
+    Type,
+    Source,
+    When,
+}
+
+impl FilterMenu {
+    pub const ALL: [FilterMenu; 3] = [FilterMenu::Type, FilterMenu::Source, FilterMenu::When];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            FilterMenu::Type => "Type",
+            FilterMenu::Source => "Source",
+            FilterMenu::When => "When",
+        }
+    }
+
+    pub fn mnemonic(self) -> char {
+        match self {
+            FilterMenu::Type => 't',
+            FilterMenu::Source => 's',
+            FilterMenu::When => 'w',
+        }
+    }
+
+    pub fn from_mnemonic(c: char) -> Option<FilterMenu> {
+        FilterMenu::ALL.into_iter().find(|m| m.mnemonic() == c)
+    }
+
+    pub fn shift(self, delta: i64) -> FilterMenu {
+        let n = FilterMenu::ALL.len() as i64;
+        let at = FilterMenu::ALL.iter().position(|m| *m == self).unwrap_or(0) as i64;
+        FilterMenu::ALL[(at + delta).rem_euclid(n) as usize]
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MenuAction {
+    Step(i64),
+    First,
+    Last,
+    Choose,
+    Close,
+    Switch(i64),
+}
+
+pub fn map_menu_key(key: Key, mods: Mods) -> Option<MenuAction> {
+    if mods.ctrl || mods.alt {
+        return None;
+    }
+    match key {
+        Key::Up => Some(MenuAction::Step(-1)),
+        Key::Down => Some(MenuAction::Step(1)),
+        Key::Home | Key::PageUp => Some(MenuAction::First),
+        Key::End | Key::PageDown => Some(MenuAction::Last),
+        Key::Enter | Key::Space => Some(MenuAction::Choose),
+        Key::Escape => Some(MenuAction::Close),
+        Key::Left => Some(MenuAction::Switch(-1)),
+        Key::Right => Some(MenuAction::Switch(1)),
+        Key::Tab => Some(MenuAction::Switch(if mods.shift { -1 } else { 1 })),
+        _ => None,
+    }
+}
+
+pub fn menu_step(current: usize, len: usize, action: MenuAction) -> usize {
+    if len == 0 {
+        return 0;
+    }
+    match action {
+        MenuAction::Step(d) => (current as i64 + d).rem_euclid(len as i64) as usize,
+        MenuAction::First => 0,
+        MenuAction::Last => len - 1,
+        _ => current.min(len - 1),
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Action {
     Move(i64),
     Page(i64),
@@ -82,6 +159,7 @@ pub enum Action {
     ClearSearch,
     Close,
     Unfold,
+    Filter(FilterMenu),
 }
 
 impl Action {
@@ -109,6 +187,7 @@ pub fn map_key(key: Key, mods: Mods, ctx: KeyCtx) -> Option<Action> {
     }
 
     match key {
+        Key::Char(c) if mods.alt && !mods.ctrl => FilterMenu::from_mnemonic(c).map(Action::Filter),
         Key::Escape if ctx.entry_empty && !ctx.has_folded => Some(Action::Close),
         Key::Escape => Some(Action::ClearSearch),
         Key::Enter if mods.shift => Some(Action::Reveal),
@@ -344,6 +423,57 @@ mod tests {
             ..ctx()
         };
         assert_eq!(map_key(Key::Backspace, CTRL, selecting), None);
+    }
+
+    #[test]
+    fn alt_mnemonics_open_filter_menus() {
+        const ALT: Mods = Mods {
+            ctrl: false,
+            shift: false,
+            alt: true,
+        };
+        assert_eq!(
+            map_key(Key::Char('t'), ALT, ctx()),
+            Some(Action::Filter(FilterMenu::Type))
+        );
+        assert_eq!(
+            map_key(Key::Char('s'), ALT, ctx()),
+            Some(Action::Filter(FilterMenu::Source))
+        );
+        assert_eq!(
+            map_key(Key::Char('w'), ALT, ctx()),
+            Some(Action::Filter(FilterMenu::When))
+        );
+        assert_eq!(map_key(Key::Char('q'), ALT, ctx()), None);
+        assert_eq!(map_key(Key::Char('t'), NONE, ctx()), None);
+        assert!(!Action::Filter(FilterMenu::Type).is_navigation());
+    }
+
+    #[test]
+    fn open_menus_take_arrows_enter_tab_and_escape() {
+        assert_eq!(map_menu_key(Key::Down, NONE), Some(MenuAction::Step(1)));
+        assert_eq!(map_menu_key(Key::Up, NONE), Some(MenuAction::Step(-1)));
+        assert_eq!(map_menu_key(Key::Enter, NONE), Some(MenuAction::Choose));
+        assert_eq!(map_menu_key(Key::Space, NONE), Some(MenuAction::Choose));
+        assert_eq!(map_menu_key(Key::Escape, NONE), Some(MenuAction::Close));
+        assert_eq!(map_menu_key(Key::Tab, NONE), Some(MenuAction::Switch(1)));
+        assert_eq!(map_menu_key(Key::Tab, SHIFT), Some(MenuAction::Switch(-1)));
+        assert_eq!(map_menu_key(Key::Right, NONE), Some(MenuAction::Switch(1)));
+        assert_eq!(map_menu_key(Key::Char('p'), NONE), None);
+        assert_eq!(map_menu_key(Key::Down, CTRL), None);
+    }
+
+    #[test]
+    fn menu_highlight_wraps_and_menus_cycle() {
+        assert_eq!(menu_step(0, 6, MenuAction::Step(-1)), 5);
+        assert_eq!(menu_step(5, 6, MenuAction::Step(1)), 0);
+        assert_eq!(menu_step(2, 6, MenuAction::Last), 5);
+        assert_eq!(menu_step(4, 6, MenuAction::First), 0);
+        assert_eq!(menu_step(9, 4, MenuAction::Choose), 3);
+        assert_eq!(menu_step(0, 0, MenuAction::Step(1)), 0);
+        assert_eq!(FilterMenu::When.shift(1), FilterMenu::Type);
+        assert_eq!(FilterMenu::Type.shift(-1), FilterMenu::When);
+        assert_eq!(FilterMenu::Source.label(), "Source");
     }
 
     #[test]

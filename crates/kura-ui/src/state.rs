@@ -270,6 +270,20 @@ impl Results {
     }
 }
 
+pub fn reveal_scroll(current: f32, caret_x: f32, line_w: f32, view_w: f32, pad: f32) -> f32 {
+    if view_w <= 0. || line_w + pad <= view_w {
+        return 0.;
+    }
+    let mut scroll = current;
+    if caret_x - scroll > view_w - pad {
+        scroll = caret_x - view_w + pad;
+    }
+    if caret_x - scroll < pad {
+        scroll = caret_x - pad;
+    }
+    scroll.clamp(0., line_w + pad - view_w)
+}
+
 pub fn vertical_step(view: View) -> i64 {
     match view {
         View::List => 1,
@@ -467,6 +481,17 @@ mod tests {
         r.replace(3, vec![hit(9, "/x")]);
         assert_eq!(r.selected, 0);
         assert_eq!(vertical_step(View::Grid), GRID_COLS as i64);
+    }
+
+    #[test]
+    fn long_queries_scroll_to_keep_the_caret_visible() {
+        assert_eq!(reveal_scroll(0., 50., 100., 300., 8.), 0.);
+        assert_eq!(reveal_scroll(0., 600., 600., 300., 8.), 308.);
+        assert_eq!(reveal_scroll(308., 590., 600., 300., 8.), 308.);
+        assert_eq!(reveal_scroll(308., 200., 600., 300., 8.), 192.);
+        assert_eq!(reveal_scroll(308., 0., 600., 300., 8.), 0.);
+        assert_eq!(reveal_scroll(500., 600., 600., 300., 8.), 308.);
+        assert_eq!(reveal_scroll(120., 40., 250., 300., 8.), 0.);
     }
 
     #[test]

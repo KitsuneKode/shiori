@@ -1,11 +1,14 @@
 use crate::origin::{load_browser_origins, origin_from_path_hint, origin_from_xattr};
 use crate::query::ParsedQuery;
+use crate::redact::redact_secrets;
 use crate::thumb::cached_thumb;
 use rusqlite::{Connection, Result, params};
 use serde::Serialize;
+use std::borrow::Cow;
 use std::collections::HashMap;
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::Read;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -64,52 +67,162 @@ pub fn home_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("/tmp"))
 }
 
-pub fn open_db(path: &Path) -> Result<Connection> {
-    if let Some(parent) = path.parent() {
-        let _ = fs::create_dir_all(parent);
+pub const SCHEMA_VERSION: i64 = 2;
+const HASH_HEAD: usize = 64 * 1024;
+
+const SCHEMA: &str = "
+    CREATE TABLE IF NOT EXISTS files (
+        id INTEGER PRIMARY KEY,
+        path TEXT NOT NULL UNIQUE,
+        name TEXT NOT NULL,
+        ext TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        size INTEGER NOT NULL,
+        mtime INTEGER NOT NULL,
+        hidden INTEGER NOT NULL DEFAULT 0,
+        origin_url TEXT NOT NULL DEFAULT '',
+        origin_label TEXT NOT NULL DEFAULT '',
+        body TEXT NOT NULL DEFAULT '',
+        content_hash TEXT NOT NULL DEFAULT '',
+        ocr_done INTEGER NOT NULL DEFAULT 0,
+        open_count INTEGER NOT NULL DEFAULT 0,
+        last_open INTEGER NOT NULL DEFAULT 0,
+        path_tokens TEXT NOT NULL DEFAULT ''
+    );
+    CREATE INDEX IF NOT EXISTS idx_files_kind_mtime ON files(kind, mtime DESC);
+    CREATE INDEX IF NOT EXISTS idx_files_size ON files(size);
+    CREATE INDEX IF NOT EXISTS idx_files_origin ON files(origin_label);
+    CREATE VIRTUAL TABLE IF NOT EXISTS files_fts USING fts5(
+        name,
+        path_tokens,
+        origin_label,
+        body,
+        content='files',
+        content_rowid='id',
+        tokenize='unicode61 remove_diacritics 2'
+    );
+    CREATE VIRTUAL TABLE IF NOT EXISTS files_tri USING fts5(
+        name,
+        content='files',
+        content_rowid='id',
+        tokenize='trigram'
+    );
+";
+
+const TRIGGERS: &str = "
+    CREATE TRIGGER IF NOT EXISTS files_fts_ai AFTER INSERT ON files BEGIN
+        INSERT INTO files_fts(rowid, name, path_tokens, origin_label, body)
+        VALUES (new.id, new.name, new.path_tokens, new.origin_label, new.body);
+        INSERT INTO files_tri(rowid, name) VALUES (new.id, new.name);
+    END;
+    CREATE TRIGGER IF NOT EXISTS files_fts_ad AFTER DELETE ON files BEGIN
+        INSERT INTO files_fts(files_fts, rowid, name, path_tokens, origin_label, body)
+        VALUES ('delete', old.id, old.name, old.path_tokens, old.origin_label, old.body);
+        INSERT INTO files_tri(files_tri, rowid, name) VALUES ('delete', old.id, old.name);
+    END;
+    CREATE TRIGGER IF NOT EXISTS files_fts_au AFTER UPDATE OF name, path_tokens, origin_label, body ON files BEGIN
+        INSERT INTO files_fts(files_fts, rowid, name, path_tokens, origin_label, body)
+        VALUES ('delete', old.id, old.name, old.path_tokens, old.origin_label, old.body);
+        INSERT INTO files_fts(rowid, name, path_tokens, origin_label, body)
+        VALUES (new.id, new.name, new.path_tokens, new.origin_label, new.body);
+    END;
+    CREATE TRIGGER IF NOT EXISTS files_tri_au AFTER UPDATE OF name ON files BEGIN
+        INSERT INTO files_tri(files_tri, rowid, name) VALUES ('delete', old.id, old.name);
+        INSERT INTO files_tri(rowid, name) VALUES (new.id, new.name);
+    END;
+";
+
+fn set_mode(path: &Path, mode: u32) {
+    let _ = fs::set_permissions(path, fs::Permissions::from_mode(mode));
+}
+
+fn secure_storage(path: &Path) {
+    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+        if let Some(up) = dir.parent().filter(|d| !d.as_os_str().is_empty()) {
+            let _ = fs::create_dir_all(up);
+        }
+        let _ = fs::DirBuilder::new().mode(0o700).create(dir);
+        set_mode(dir, 0o700);
     }
-    let conn = Connection::open(path)?;
-    conn.execute_batch(
-        "
-        PRAGMA journal_mode = WAL;
-        PRAGMA synchronous = NORMAL;
-        CREATE TABLE IF NOT EXISTS files (
-            id INTEGER PRIMARY KEY,
-            path TEXT NOT NULL UNIQUE,
-            name TEXT NOT NULL,
-            ext TEXT NOT NULL,
-            kind TEXT NOT NULL,
-            size INTEGER NOT NULL,
-            mtime INTEGER NOT NULL,
-            hidden INTEGER NOT NULL DEFAULT 0,
-            origin_url TEXT NOT NULL DEFAULT '',
-            origin_label TEXT NOT NULL DEFAULT '',
-            body TEXT NOT NULL DEFAULT '',
-            content_hash TEXT NOT NULL DEFAULT '',
-            ocr_done INTEGER NOT NULL DEFAULT 0,
-            open_count INTEGER NOT NULL DEFAULT 0,
-            last_open INTEGER NOT NULL DEFAULT 0
-        );
-        CREATE INDEX IF NOT EXISTS idx_files_kind_mtime ON files(kind, mtime DESC);
-        CREATE INDEX IF NOT EXISTS idx_files_size ON files(size);
-        CREATE INDEX IF NOT EXISTS idx_files_origin ON files(origin_label);
-        CREATE VIRTUAL TABLE IF NOT EXISTS files_fts USING fts5(
-            name,
-            path_tokens,
-            origin_label,
-            body,
-            content='files',
-            content_rowid='id',
-            tokenize='unicode61 remove_diacritics 2'
-        );
-        CREATE VIRTUAL TABLE IF NOT EXISTS files_tri USING fts5(
-            name,
-            content='files',
-            content_rowid='id',
-            tokenize='trigram'
-        );
-        ",
-    )?;
+    let _ = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .mode(0o600)
+        .open(path);
+    secure_db_files(path);
+}
+
+fn secure_db_files(path: &Path) {
+    set_mode(path, 0o600);
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let mut side = path.as_os_str().to_owned();
+        side.push(suffix);
+        let side = PathBuf::from(side);
+        if side.exists() {
+            set_mode(&side, 0o600);
+        }
+    }
+}
+
+fn has_column(conn: &Connection, table: &str, column: &str) -> Result<bool> {
+    let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+    let names = stmt
+        .query_map([], |r| r.get::<_, String>(1))?
+        .collect::<Result<Vec<_>>>()?;
+    Ok(names.iter().any(|n| n == column))
+}
+
+fn migrate(conn: &mut Connection) -> Result<()> {
+    let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    let tx = conn.transaction()?;
+    tx.execute_batch(SCHEMA)?;
+    let mut rebuild = false;
+    if !has_column(&tx, "files", "path_tokens")? {
+        tx.execute_batch(
+            "ALTER TABLE files ADD COLUMN path_tokens TEXT NOT NULL DEFAULT '';
+             UPDATE files SET path_tokens =
+                 replace(replace(replace(replace(path, '/', ' '), '_', ' '), '-', ' '), '.', ' ');",
+        )?;
+        rebuild = true;
+    }
+    if version < SCHEMA_VERSION {
+        redact_stored_bodies(&tx)?;
+        rebuild = true;
+    }
+    tx.execute_batch(TRIGGERS)?;
+    if rebuild {
+        tx.execute_batch(
+            "INSERT INTO files_fts(files_fts) VALUES('rebuild');
+             INSERT INTO files_tri(files_tri) VALUES('rebuild');",
+        )?;
+    }
+    if version < SCHEMA_VERSION {
+        tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+    }
+    tx.commit()
+}
+
+fn redact_stored_bodies(conn: &Connection) -> Result<()> {
+    let rows: Vec<(i64, String)> = conn
+        .prepare("SELECT id, body FROM files WHERE body != ''")?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<Result<_>>()?;
+    let mut update = conn.prepare("UPDATE files SET body = ?1 WHERE id = ?2")?;
+    for (id, body) in rows {
+        if let Cow::Owned(clean) = redact_secrets(&body) {
+            update.execute(params![clean, id])?;
+        }
+    }
+    Ok(())
+}
+
+pub fn open_db(path: &Path) -> Result<Connection> {
+    secure_storage(path);
+    let mut conn = Connection::open(path)?;
+    conn.busy_timeout(std::time::Duration::from_secs(5))?;
+    conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;")?;
+    migrate(&mut conn)?;
+    secure_db_files(path);
     Ok(conn)
 }
 
@@ -143,36 +256,35 @@ fn on_ac_power() -> bool {
     true
 }
 
+fn run_text(cmd: &mut Command, limit: usize) -> Option<String> {
+    let out = cmd.output().ok().filter(|o| o.status.success())?;
+    Some(
+        String::from_utf8_lossy(&out.stdout)
+            .trim()
+            .chars()
+            .take(limit)
+            .collect(),
+    )
+}
+
 fn extract_text(path: &Path, kind: &str, allow_ocr: bool) -> (String, bool) {
-    if kind == "pdf" {
-        if let Ok(out) = Command::new("pdftotext")
-            .args(["-l", "15", "-q"])
+    let text = if kind == "pdf" {
+        let mut cmd = Command::new("pdftotext");
+        cmd.args(["-l", "15", "-q"]).arg(path).arg("-");
+        run_text(&mut cmd, 16_000).filter(|t| !t.is_empty())
+    } else if allow_ocr && (kind == "screenshot" || kind == "image") && on_ac_power() {
+        let mut cmd = Command::new("nice");
+        cmd.args(["-n", "19", "tesseract"])
             .arg(path)
-            .arg("-")
-            .output()
-            && out.status.success()
-        {
-            let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            if !text.is_empty() {
-                return (text.chars().take(16_000).collect(), true);
-            }
-        }
-        return (String::new(), false);
+            .args(["stdout", "--psm", "3", "-l", "eng"]);
+        run_text(&mut cmd, 8_000)
+    } else {
+        None
+    };
+    match text {
+        Some(text) => (redact_secrets(&text).into_owned(), true),
+        None => (String::new(), false),
     }
-    if allow_ocr
-        && (kind == "screenshot" || kind == "image")
-        && on_ac_power()
-        && let Ok(out) = Command::new("nice")
-            .args(["-n", "19", "tesseract"])
-            .arg(path)
-            .args(["stdout", "--psm", "3", "-l", "eng"])
-            .output()
-        && out.status.success()
-    {
-        let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        return (text.chars().take(8_000).collect(), true);
-    }
-    (String::new(), false)
 }
 
 fn path_tokens(path: &Path) -> String {
@@ -205,16 +317,54 @@ pub fn default_roots(home: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct IndexStats {
+    pub indexed: usize,
+    pub skipped: usize,
+    pub pruned: usize,
+    pub hashed: usize,
+}
+
+fn under_root(path: &str, root: &str) -> bool {
+    let root = root.trim_end_matches('/');
+    path.strip_prefix(root)
+        .is_some_and(|rest| rest.starts_with('/'))
+}
+
+fn prune_missing(tx: &Connection, roots: &[PathBuf]) -> Result<usize> {
+    let live: Vec<String> = roots
+        .iter()
+        .filter(|r| r.is_dir())
+        .map(|r| r.to_string_lossy().to_string())
+        .collect();
+    if live.is_empty() {
+        return Ok(0);
+    }
+    let gone: Vec<i64> = tx
+        .prepare("SELECT id, path FROM files")?
+        .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?
+        .collect::<Result<Vec<_>>>()?
+        .into_iter()
+        .filter(|(_, p)| live.iter().any(|root| under_root(p, root)))
+        .filter(|(_, p)| fs::symlink_metadata(p).is_err())
+        .map(|(id, _)| id)
+        .collect();
+    let mut del = tx.prepare("DELETE FROM files WHERE id = ?1")?;
+    for id in &gone {
+        del.execute(params![id])?;
+    }
+    Ok(gone.len())
+}
+
 pub fn index_roots(
     conn: &mut Connection,
     roots: &[PathBuf],
     include_hidden: bool,
     with_ocr: bool,
     home: &Path,
-) -> Result<(usize, usize)> {
+) -> Result<IndexStats> {
     let browser_origins = load_browser_origins(home);
-    let mut indexed = 0usize;
-    let mut skipped = 0usize;
+    let mut stats = IndexStats::default();
     let tx = conn.transaction()?;
 
     for root in roots {
@@ -253,19 +403,28 @@ pub fn index_roots(
                 .unwrap_or(0);
             let path_str = path.to_string_lossy().to_string();
 
-            let existing: Option<(i64, i64, i64, i64)> = tx
+            let existing: Option<(i64, i64, i64, String)> = tx
                 .query_row(
-                    "SELECT id, mtime, size, ocr_done FROM files WHERE path = ?1",
+                    "SELECT mtime, size, ocr_done, content_hash FROM files WHERE path = ?1",
                     params![path_str],
                     |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
                 )
                 .ok();
-            if let Some((_, old_m, old_s, old_ocr)) = existing
+            if let Some((old_m, old_s, old_ocr, old_hash)) = existing
                 && old_m == mtime
                 && old_s == size
                 && (!with_ocr || old_ocr == 1)
             {
-                skipped += 1;
+                if old_hash.is_empty()
+                    && let Some(h) = head_hash(path)
+                {
+                    tx.execute(
+                        "UPDATE files SET content_hash = ?1 WHERE path = ?2",
+                        params![h, path_str],
+                    )?;
+                    stats.hashed += 1;
+                }
+                stats.skipped += 1;
                 continue;
             }
 
@@ -280,16 +439,22 @@ pub fn index_roots(
                 .or_else(|| origin_from_path_hint(path))
                 .unwrap_or_default();
             let (body, ocr_done) = extract_text(path, kind, with_ocr);
+            let hash = head_hash(path).unwrap_or_default();
+            if !hash.is_empty() {
+                stats.hashed += 1;
+            }
 
             tx.execute(
-                "INSERT INTO files (path, name, ext, kind, size, mtime, hidden, origin_url, origin_label, body, ocr_done)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+                "INSERT INTO files (path, name, ext, kind, size, mtime, hidden, origin_url, origin_label, body, ocr_done, content_hash, path_tokens)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
                  ON CONFLICT(path) DO UPDATE SET
                    name=excluded.name, ext=excluded.ext, kind=excluded.kind,
                    size=excluded.size, mtime=excluded.mtime, hidden=excluded.hidden,
                    origin_url=excluded.origin_url, origin_label=excluded.origin_label,
                    body=CASE WHEN excluded.body != '' THEN excluded.body ELSE files.body END,
-                   ocr_done=CASE WHEN excluded.ocr_done = 1 THEN 1 ELSE files.ocr_done END",
+                   ocr_done=CASE WHEN excluded.ocr_done = 1 THEN 1 ELSE files.ocr_done END,
+                   content_hash=excluded.content_hash,
+                   path_tokens=excluded.path_tokens",
                 params![
                     path_str,
                     name,
@@ -301,31 +466,18 @@ pub fn index_roots(
                     origin_url,
                     origin_label,
                     body,
-                    i32::from(ocr_done)
+                    i32::from(ocr_done),
+                    hash,
+                    path_tokens(path),
                 ],
             )?;
-            let row_id: i64 = tx.query_row(
-                "SELECT id FROM files WHERE path = ?1",
-                params![path_str],
-                |r| r.get(0),
-            )?;
-            let ptoks = path_tokens(path);
-            let _ = tx.execute("DELETE FROM files_fts WHERE rowid = ?1", params![row_id]);
-            tx.execute(
-                "INSERT INTO files_fts (rowid, name, path_tokens, origin_label, body) VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![row_id, name, ptoks, origin_label, body],
-            )?;
-            let _ = tx.execute("DELETE FROM files_tri WHERE rowid = ?1", params![row_id]);
-            tx.execute(
-                "INSERT INTO files_tri (rowid, name) VALUES (?1, ?2)",
-                params![row_id, name],
-            )?;
-            indexed += 1;
+            stats.indexed += 1;
         }
     }
 
+    stats.pruned = prune_missing(&tx, roots)?;
     tx.commit()?;
-    Ok((indexed, skipped))
+    Ok(stats)
 }
 
 pub fn mime_for_ext(ext: &str) -> &'static str {
@@ -442,6 +594,85 @@ fn find_match_info(name: &str, snippet: &str, terms: &[String]) -> MatchInfo {
     }
 }
 
+fn now_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+pub fn frecency(opens: i64, mtime: i64, now: i64) -> f64 {
+    let age_days = (now - mtime).max(0) as f64 / 86400.0;
+    (opens as f64 * 2.0) + 10.0 / (1.0 + age_days / 7.0)
+}
+
+const FRECENCY_SQL: &str =
+    "(f.open_count * 2.0 + 10.0 / (1.0 + (max(?{now} - f.mtime, 0) / 86400.0) / 7.0))";
+
+pub fn fts_expression(terms: &[String]) -> Option<String> {
+    let parts: Vec<String> = terms
+        .iter()
+        .map(|t| t.replace('"', ""))
+        .filter(|t| t.chars().any(char::is_alphanumeric))
+        .map(|t| format!("\"{t}\"*"))
+        .collect();
+    (!parts.is_empty()).then(|| parts.join(" AND "))
+}
+
+struct Row {
+    id: i64,
+    path: String,
+    name: String,
+    ext: String,
+    kind: String,
+    size: i64,
+    mtime: i64,
+    origin_label: String,
+    origin_url: String,
+    snippet: String,
+}
+
+impl Row {
+    fn read(r: &rusqlite::Row<'_>) -> Result<Row> {
+        Ok(Row {
+            id: r.get(0)?,
+            path: r.get(1)?,
+            name: r.get(2)?,
+            ext: r.get(3)?,
+            kind: r.get(4)?,
+            size: r.get(5)?,
+            mtime: r.get(6)?,
+            origin_label: r.get(7)?,
+            origin_url: r.get(8)?,
+            snippet: r.get(9)?,
+        })
+    }
+
+    fn into_hit(self, terms: &[String], score: f64) -> Hit {
+        let thumb = cached_thumb(Path::new(&self.path));
+        let origin = build_origin(&self.origin_label, &self.origin_url);
+        let match_info = find_match_info(&self.name, &self.snippet, terms);
+        Hit {
+            id: self.id,
+            mime: mime_for_ext(&self.ext).to_string(),
+            path: self.path,
+            name: self.name,
+            kind: self.kind,
+            size: self.size.max(0) as u64,
+            mtime: self.mtime,
+            origin_label: self.origin_label,
+            origin,
+            match_info,
+            thumb,
+            snippet: self.snippet,
+            score,
+        }
+    }
+}
+
+const COLUMNS: &str =
+    "f.id, f.path, f.name, f.ext, f.kind, f.size, f.mtime, f.origin_label, f.origin_url";
+
 pub fn search(conn: &Connection, q: &ParsedQuery, limit: usize) -> Result<Vec<Hit>> {
     let mut clauses: Vec<String> = Vec::new();
     let mut values: Vec<rusqlite::types::Value> = Vec::new();
@@ -488,78 +719,50 @@ pub fn search(conn: &Connection, q: &ParsedQuery, limit: usize) -> Result<Vec<Hi
         clauses.push(format!("f.mtime < ?{}", values.len()));
     }
 
-    let now_s = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs() as f64)
-        .unwrap_or(0.0);
-
+    let now = now_secs();
     let where_sql = if clauses.is_empty() {
         "1=1".to_string()
     } else {
         clauses.join(" AND ")
     };
+    let filter_values = values.clone();
 
-    let mut hits = Vec::new();
-    if q.terms.is_empty() {
+    let Some(fts_expr) = fts_expression(&q.terms) else {
+        values.push(now.into());
+        let now_idx = values.len();
         values.push((limit as i64).into());
         let sql = format!(
-            "SELECT f.id, f.path, f.name, f.ext, f.kind, f.size, f.mtime, f.origin_label, f.origin_url, substr(f.body, 1, 180), f.open_count
+            "SELECT {COLUMNS}, substr(f.body, 1, 180), f.open_count
              FROM files f WHERE {where_sql}
-             ORDER BY f.mtime DESC LIMIT ?{}",
-            values.len()
+             ORDER BY {frecency} DESC, f.mtime DESC LIMIT ?{lim}",
+            frecency = FRECENCY_SQL.replace("{now}", &now_idx.to_string()),
+            lim = values.len()
         );
         let mut stmt = conn.prepare(&sql)?;
-        let rows = stmt.query_map(rusqlite::params_from_iter(values.iter()), |r| {
-            let id: i64 = r.get(0)?;
-            let path: String = r.get(1)?;
-            let name: String = r.get(2)?;
-            let ext: String = r.get(3)?;
-            let kind: String = r.get(4)?;
-            let mtime: i64 = r.get(6)?;
-            let origin_label: String = r.get(7)?;
-            let origin_url: String = r.get(8)?;
-            let snippet: String = r.get(9)?;
-            let opens: i64 = r.get(10)?;
-            let age_days = ((now_s - mtime as f64).max(0.0)) / 86400.0;
-            let score = (opens as f64 * 2.0) + 10.0 / (1.0 + age_days / 7.0);
-            let thumb = cached_thumb(Path::new(&path));
-            let origin = build_origin(&origin_label, &origin_url);
-            let match_info = find_match_info(&name, &snippet, &q.terms);
-            Ok(Hit {
-                id,
-                path,
-                name,
-                kind,
-                mime: mime_for_ext(&ext).to_string(),
-                size: r.get::<_, i64>(5)? as u64,
-                mtime,
-                origin_label,
-                origin,
-                match_info,
-                thumb,
-                snippet,
-                score,
+        let mut hits = stmt
+            .query_map(rusqlite::params_from_iter(values.iter()), |r| {
+                let row = Row::read(r)?;
+                let opens: i64 = r.get(10)?;
+                Ok((row, opens))
+            })?
+            .map(|res| {
+                res.map(|(row, opens)| {
+                    let score = frecency(opens, row.mtime, now);
+                    row.into_hit(&[], score)
+                })
             })
-        })?;
-        for row in rows.flatten() {
-            hits.push(row);
-        }
+            .collect::<Result<Vec<_>>>()?;
+        hits.sort_by(|a, b| b.score.total_cmp(&a.score).then(b.mtime.cmp(&a.mtime)));
         return Ok(hits);
-    }
+    };
 
-    let fts_expr = q
-        .terms
-        .iter()
-        .map(|t| format!("\"{}\"*", t.replace('"', "")))
-        .collect::<Vec<_>>()
-        .join(" AND ");
     values.push(fts_expr.into());
     let fts_idx = values.len();
     values.push((limit as i64).into());
     let lim_idx = values.len();
 
     let sql = format!(
-        "SELECT f.id, f.path, f.name, f.ext, f.kind, f.size, f.mtime, f.origin_label, f.origin_url,
+        "SELECT {COLUMNS},
                 snippet(files_fts, 3, '', '', '…', 18),
                 bm25(files_fts, 8.0, 2.0, 3.0, 1.5),
                 f.open_count
@@ -569,97 +772,44 @@ pub fn search(conn: &Connection, q: &ParsedQuery, limit: usize) -> Result<Vec<Hi
          ORDER BY bm25(files_fts, 8.0, 2.0, 3.0, 1.5) ASC
          LIMIT ?{lim_idx}"
     );
+    let now_f = now as f64;
     let mut stmt = conn.prepare(&sql)?;
-    let rows = stmt.query_map(rusqlite::params_from_iter(values.iter()), |r| {
-        let id: i64 = r.get(0)?;
-        let path: String = r.get(1)?;
-        let name: String = r.get(2)?;
-        let ext: String = r.get(3)?;
-        let kind: String = r.get(4)?;
-        let mtime: i64 = r.get(6)?;
-        let origin_label: String = r.get(7)?;
-        let origin_url: String = r.get(8)?;
-        let snippet: String = r.get(9)?;
-        let bm25: f64 = r.get(10)?;
-        let opens: i64 = r.get(11)?;
-        let age_days = ((now_s - mtime as f64).max(0.0)) / 86400.0;
-        let score = (-bm25) + (opens as f64 * 1.5) + 3.0 / (1.0 + age_days / 14.0);
-        let thumb = cached_thumb(Path::new(&path));
-        let origin = build_origin(&origin_label, &origin_url);
-        let match_info = find_match_info(&name, &snippet, &q.terms);
-        Ok(Hit {
-            id,
-            path,
-            name,
-            kind,
-            mime: mime_for_ext(&ext).to_string(),
-            size: r.get::<_, i64>(5)? as u64,
-            mtime,
-            origin_label,
-            origin,
-            match_info,
-            thumb,
-            snippet,
-            score,
+    let mut hits = stmt
+        .query_map(rusqlite::params_from_iter(values.iter()), |r| {
+            let row = Row::read(r)?;
+            let bm25: f64 = r.get(10)?;
+            let opens: i64 = r.get(11)?;
+            Ok((row, bm25, opens))
+        })?
+        .map(|res| {
+            res.map(|(row, bm25, opens)| {
+                let age_days = ((now_f - row.mtime as f64).max(0.0)) / 86400.0;
+                let score = (-bm25) + (opens as f64 * 1.5) + 3.0 / (1.0 + age_days / 14.0);
+                row.into_hit(&q.terms, score)
+            })
         })
-    })?;
-    for row in rows.flatten() {
-        hits.push(row);
-    }
+        .collect::<Result<Vec<_>>>()?;
 
-    if hits.is_empty() && q.terms.len() == 1 && q.terms[0].len() >= 3 {
-        let mut tri_vals = values[..values.len() - 2].to_vec();
+    if hits.is_empty() && q.terms.len() == 1 && q.terms[0].chars().count() >= 3 {
+        let mut tri_vals = filter_values;
         tri_vals.push(format!("\"{}\"", q.terms[0].replace('"', "")).into());
         let tri_idx = tri_vals.len();
         tri_vals.push((limit as i64).into());
         let tri_lim = tri_vals.len();
         let sql_tri = format!(
-            "SELECT f.id, f.path, f.name, f.ext, f.kind, f.size, f.mtime, f.origin_label, f.origin_url, substr(f.body, 1, 160)
+            "SELECT {COLUMNS}, substr(f.body, 1, 160)
              FROM files_tri JOIN files f ON f.id = files_tri.rowid
              WHERE files_tri MATCH ?{tri_idx} AND {where_sql}
              ORDER BY f.mtime DESC LIMIT ?{tri_lim}"
         );
-        if let Ok(mut s2) = conn.prepare(&sql_tri)
-            && let Ok(rows2) = s2.query_map(rusqlite::params_from_iter(tri_vals.iter()), |r| {
-                let id: i64 = r.get(0)?;
-                let path: String = r.get(1)?;
-                let name: String = r.get(2)?;
-                let ext: String = r.get(3)?;
-                let kind: String = r.get(4)?;
-                let origin_label: String = r.get(7)?;
-                let origin_url: String = r.get(8)?;
-                let snippet: String = r.get(9)?;
-                let thumb = cached_thumb(Path::new(&path));
-                let origin = build_origin(&origin_label, &origin_url);
-                let match_info = find_match_info(&name, &snippet, &q.terms);
-                Ok(Hit {
-                    id,
-                    path,
-                    name,
-                    kind,
-                    mime: mime_for_ext(&ext).to_string(),
-                    size: r.get::<_, i64>(5)? as u64,
-                    mtime: r.get(6)?,
-                    origin_label,
-                    origin,
-                    match_info,
-                    thumb,
-                    snippet,
-                    score: 1.0,
-                })
-            })
-        {
-            for row in rows2.flatten() {
-                hits.push(row);
-            }
-        }
+        let mut s2 = conn.prepare(&sql_tri)?;
+        let rows = s2
+            .query_map(rusqlite::params_from_iter(tri_vals.iter()), Row::read)?
+            .collect::<Result<Vec<_>>>()?;
+        hits.extend(rows.into_iter().map(|row| row.into_hit(&q.terms, 1.0)));
     }
 
-    hits.sort_by(|a, b| {
-        b.score
-            .partial_cmp(&a.score)
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
+    hits.sort_by(|a, b| b.score.total_cmp(&a.score));
     Ok(hits)
 }
 
@@ -669,14 +819,24 @@ pub fn find_duplicates_for(conn: &Connection, target_path: &str) -> Result<Vec<S
         return Ok(Vec::new());
     };
     let size = meta.len() as i64;
-    let Some(target_full) = full_hash(target) else {
+    let Some(target_head) = head_hash(target) else {
         return Ok(Vec::new());
     };
-    let mut stmt = conn.prepare("SELECT path FROM files WHERE size = ?1 AND path != ?2")?;
-    let rows = stmt.query_map(params![size, target_path], |r| r.get::<_, String>(0))?;
+    let mut target_full: Option<String> = None;
+    let mut stmt =
+        conn.prepare("SELECT path, content_hash FROM files WHERE size = ?1 AND path != ?2")?;
+    let rows = stmt
+        .query_map(params![size, target_path], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?
+        .collect::<Result<Vec<_>>>()?;
     let mut out = Vec::new();
-    for p in rows.flatten() {
-        if full_hash(Path::new(&p)).as_deref() == Some(&target_full) {
+    for (p, stored) in rows {
+        if !stored.is_empty() && stored != target_head {
+            continue;
+        }
+        let full = target_full.get_or_insert_with(|| full_hash(target).unwrap_or_default());
+        if !full.is_empty() && full_hash(Path::new(&p)).as_deref() == Some(full.as_str()) {
             out.push(p);
         }
     }
@@ -684,46 +844,22 @@ pub fn find_duplicates_for(conn: &Connection, target_path: &str) -> Result<Vec<S
 }
 
 pub fn remove_path(conn: &Connection, path: &str) -> Result<bool> {
-    let row: Option<(i64, String, String, String)> = conn
-        .query_row(
-            "SELECT id, name, origin_label, body FROM files WHERE path = ?1",
-            params![path],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-        )
-        .ok();
-    let Some((id, name, origin_label, body)) = row else {
-        return Ok(false);
-    };
-    let ptoks = path_tokens(Path::new(path));
-    let _ = conn.execute(
-        "INSERT INTO files_fts (files_fts, rowid, name, path_tokens, origin_label, body) VALUES ('delete', ?1, ?2, ?3, ?4, ?5)",
-        params![id, name, ptoks, origin_label, body],
-    );
-    let _ = conn.execute(
-        "INSERT INTO files_tri (files_tri, rowid, name) VALUES ('delete', ?1, ?2)",
-        params![id, name],
-    );
-    conn.execute("DELETE FROM files WHERE id = ?1", params![id])?;
-    Ok(true)
+    Ok(conn.execute("DELETE FROM files WHERE path = ?1", params![path])? > 0)
 }
 
 pub fn record_open(conn: &Connection, path: &str) -> Result<()> {
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0);
     conn.execute(
         "UPDATE files SET open_count = open_count + 1, last_open = ?1 WHERE path = ?2",
-        params![now, path],
+        params![now_secs(), path],
     )?;
     Ok(())
 }
 
-fn partial_hash(path: &Path) -> Option<String> {
-    let mut f = File::open(path).ok()?;
-    let mut buf = vec![0u8; 65536];
-    let n = f.read(&mut buf).ok()?;
-    Some(blake3::hash(&buf[..n]).to_hex().to_string())
+pub fn head_hash(path: &Path) -> Option<String> {
+    let f = File::open(path).ok()?;
+    let mut buf = Vec::with_capacity(HASH_HEAD);
+    f.take(HASH_HEAD as u64).read_to_end(&mut buf).ok()?;
+    Some(blake3::hash(&buf).to_hex().to_string())
 }
 
 fn full_hash(path: &Path) -> Option<String> {
@@ -735,51 +871,58 @@ fn full_hash(path: &Path) -> Option<String> {
 
 pub fn find_duplicates(conn: &Connection, min_bytes: u64) -> Result<Vec<DupGroup>> {
     let mut stmt = conn.prepare(
-        "SELECT path, size FROM files
+        "SELECT path, size, content_hash FROM files
          WHERE size >= ?1 AND size IN (
              SELECT size FROM files WHERE size >= ?1 GROUP BY size HAVING COUNT(*) > 1
          ) ORDER BY size DESC",
     )?;
-    let mut by_size: HashMap<u64, Vec<PathBuf>> = HashMap::new();
-    let rows = stmt.query_map(params![min_bytes as i64], |r| {
-        Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? as u64))
-    })?;
-    for (p, sz) in rows.flatten() {
-        by_size.entry(sz).or_default().push(PathBuf::from(p));
+    let mut by_head: HashMap<(u64, String), Vec<PathBuf>> = HashMap::new();
+    let rows = stmt
+        .query_map(params![min_bytes as i64], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, i64>(1)? as u64,
+                r.get::<_, String>(2)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>>>()?;
+    for (p, size, stored) in rows {
+        let path = PathBuf::from(p);
+        let head = if stored.is_empty() {
+            head_hash(&path)
+        } else {
+            Some(stored)
+        };
+        if let Some(head) = head {
+            by_head.entry((size, head)).or_default().push(path);
+        }
     }
     let mut out = Vec::new();
-    for (size, paths) in by_size {
-        let mut by_partial: HashMap<String, Vec<PathBuf>> = HashMap::new();
-        for p in paths {
-            if let Some(h) = partial_hash(&p) {
-                by_partial.entry(h).or_default().push(p);
+    for ((size, _), candidates) in by_head {
+        if candidates.len() < 2 {
+            continue;
+        }
+        let mut by_full: HashMap<String, Vec<String>> = HashMap::new();
+        for p in candidates {
+            if let Some(h) = full_hash(&p) {
+                by_full
+                    .entry(h)
+                    .or_default()
+                    .push(p.to_string_lossy().to_string());
             }
         }
-        for (_, candidates) in by_partial {
-            if candidates.len() < 2 {
-                continue;
-            }
-            let mut by_full: HashMap<String, Vec<String>> = HashMap::new();
-            for p in candidates {
-                if let Some(h) = full_hash(&p) {
-                    by_full
-                        .entry(h)
-                        .or_default()
-                        .push(p.to_string_lossy().to_string());
-                }
-            }
-            for (hash, group) in by_full {
-                if group.len() > 1 {
-                    out.push(DupGroup {
-                        size,
-                        hash,
-                        paths: group,
-                    });
-                }
+        for (hash, mut group) in by_full {
+            if group.len() > 1 {
+                group.sort();
+                out.push(DupGroup {
+                    size,
+                    hash,
+                    paths: group,
+                });
             }
         }
     }
-    out.sort_by_key(|g| std::cmp::Reverse(g.size));
+    out.sort_by(|a, b| b.size.cmp(&a.size).then_with(|| a.paths.cmp(&b.paths)));
     Ok(out)
 }
 
@@ -787,24 +930,79 @@ pub fn find_duplicates(conn: &Connection, min_bytes: u64) -> Result<Vec<DupGroup
 mod tests {
     use super::*;
     use crate::query::parse_query;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new(tag: &str) -> Scratch {
+            static N: AtomicUsize = AtomicUsize::new(0);
+            let dir = std::env::temp_dir().join(format!(
+                "kura-{tag}-{}-{}",
+                std::process::id(),
+                N.fetch_add(1, Ordering::Relaxed)
+            ));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            Scratch(dir)
+        }
+
+        fn write(&self, rel: &str, body: &[u8]) -> PathBuf {
+            let p = self.0.join(rel);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(&p, body).unwrap();
+            p
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn mode(p: &Path) -> u32 {
+        fs::metadata(p).unwrap().permissions().mode() & 0o777
+    }
+
+    fn insert_doc(conn: &Connection, path: &str, kind: &str, body: &str) -> i64 {
+        let p = Path::new(path);
+        let name = p.file_name().unwrap().to_string_lossy().to_string();
+        conn.execute(
+            "INSERT INTO files (path, name, ext, kind, size, mtime, body, path_tokens)
+             VALUES (?1, ?2, ?3, ?4, 10, ?5, ?6, ?7)",
+            params![path, name, kind, kind, now_secs(), body, path_tokens(p)],
+        )
+        .unwrap();
+        conn.last_insert_rowid()
+    }
+
+    fn set_mtime(p: &Path, secs_ago: u64) {
+        let t = SystemTime::now() - Duration::from_secs(secs_ago);
+        File::options()
+            .write(true)
+            .open(p)
+            .unwrap()
+            .set_modified(t)
+            .unwrap();
+    }
 
     #[test]
     fn indexes_and_searches_with_nl_chips_and_duplicates() {
-        let dir = std::env::temp_dir().join(format!("kura-test-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(dir.join("Downloads/Whatsapp")).unwrap();
-        let f1 = dir.join("Downloads/Whatsapp/invoice-march.txt");
-        let f2 = dir.join("Downloads/invoice-copy.txt");
-        fs::write(&f1, "March invoice total 500").unwrap();
-        fs::write(&f2, "March invoice total 500").unwrap();
+        let dir = Scratch::new("basic");
+        let f1 = dir.write(
+            "Downloads/Whatsapp/invoice-march.txt",
+            b"March invoice total 500",
+        );
+        dir.write("Downloads/invoice-copy.txt", b"March invoice total 500");
 
-        let db_path = dir.join("kura.db");
-        let mut conn = open_db(&db_path).unwrap();
-        let (n, _) = index_roots(&mut conn, &[dir.join("Downloads")], false, false, &dir).unwrap();
-        assert_eq!(n, 2);
+        let mut conn = open_db(&dir.0.join("kura.db")).unwrap();
+        let stats =
+            index_roots(&mut conn, &[dir.0.join("Downloads")], false, false, &dir.0).unwrap();
+        assert_eq!((stats.indexed, stats.skipped, stats.pruned), (2, 0, 0));
 
-        let q = parse_query("from whatsapp invoice");
-        let hits = search(&conn, &q, 10).unwrap();
+        let hits = search(&conn, &parse_query("from whatsapp invoice"), 10).unwrap();
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].origin_label, "WhatsApp");
 
@@ -815,13 +1013,9 @@ mod tests {
         let gone = f1.to_string_lossy().to_string();
         assert!(remove_path(&conn, &gone).unwrap());
         assert!(!remove_path(&conn, &gone).unwrap());
-        assert!(
-            search(&conn, &parse_query("invoice"), 10)
-                .unwrap()
-                .iter()
-                .all(|h| h.path != gone)
-        );
-        assert_eq!(search(&conn, &parse_query("invoice"), 10).unwrap().len(), 1);
+        let left = search(&conn, &parse_query("invoice"), 10).unwrap();
+        assert_eq!(left.len(), 1);
+        assert!(left.iter().all(|h| h.path != gone));
         let fts_left: i64 = conn
             .query_row(
                 "SELECT count(*) FROM files_fts WHERE files_fts MATCH 'whatsapp'",
@@ -830,8 +1024,295 @@ mod tests {
             )
             .unwrap();
         assert_eq!(fts_left, 0);
+        conn.execute_batch("INSERT INTO files_fts(files_fts) VALUES('integrity-check')")
+            .unwrap();
+    }
 
-        let _ = fs::remove_dir_all(&dir);
+    #[test]
+    fn multi_word_queries_match_across_columns_with_snippets() {
+        let dir = Scratch::new("multi");
+        let conn = open_db(&dir.0.join("kura.db")).unwrap();
+        insert_doc(
+            &conn,
+            "/h/Paperwork/receipt-2026.pdf",
+            "pdf",
+            "Invoice from Cursor for the Pro plan, paid in full.",
+        );
+        insert_doc(&conn, "/h/Paperwork/cursor-notes.md", "document", "");
+        insert_doc(
+            &conn,
+            "/h/Downloads/invoice-cursor-march.txt",
+            "document",
+            "",
+        );
+        insert_doc(
+            &conn,
+            "/h/Downloads/unrelated.pdf",
+            "pdf",
+            "Invoice from a bakery",
+        );
+
+        let hits = search(&conn, &parse_query("invoice cursor"), 10).unwrap();
+        let names: Vec<&str> = hits.iter().map(|h| h.name.as_str()).collect();
+        assert_eq!(hits.len(), 2, "{names:?}");
+        assert!(names.contains(&"receipt-2026.pdf"));
+        assert!(names.contains(&"invoice-cursor-march.txt"));
+
+        let body_hit = hits.iter().find(|h| h.name == "receipt-2026.pdf").unwrap();
+        assert!(body_hit.snippet.contains("Cursor"), "{}", body_hit.snippet);
+        assert_eq!(body_hit.match_info.field, "body");
+        assert!(hits.windows(2).all(|w| w[0].score >= w[1].score));
+
+        let three = search(&conn, &parse_query("invoice cursor pro"), 10).unwrap();
+        assert_eq!(three.len(), 1);
+        assert_eq!(three[0].name, "receipt-2026.pdf");
+
+        let by_folder = search(&conn, &parse_query("paperwork cursor"), 10).unwrap();
+        assert_eq!(by_folder.len(), 2);
+
+        assert!(search(&conn, &parse_query("invoice \" cursor"), 10).is_ok());
+        assert!(search(&conn, &parse_query("\" * -"), 10).is_ok());
+    }
+
+    #[test]
+    fn migrates_an_old_schema_without_path_tokens() {
+        let dir = Scratch::new("migrate");
+        let db = dir.0.join("index.db");
+        {
+            let old = Connection::open(&db).unwrap();
+            old.execute_batch(
+                "CREATE TABLE files (
+                    id INTEGER PRIMARY KEY, path TEXT NOT NULL UNIQUE, name TEXT NOT NULL, ext TEXT NOT NULL,
+                    kind TEXT NOT NULL, size INTEGER NOT NULL, mtime INTEGER NOT NULL,
+                    hidden INTEGER NOT NULL DEFAULT 0, origin_url TEXT NOT NULL DEFAULT '',
+                    origin_label TEXT NOT NULL DEFAULT '', body TEXT NOT NULL DEFAULT '',
+                    content_hash TEXT NOT NULL DEFAULT '', ocr_done INTEGER NOT NULL DEFAULT 0,
+                    open_count INTEGER NOT NULL DEFAULT 0, last_open INTEGER NOT NULL DEFAULT 0);
+                 CREATE VIRTUAL TABLE files_fts USING fts5(name, path_tokens, origin_label, body,
+                    content='files', content_rowid='id', tokenize='unicode61 remove_diacritics 2');
+                 CREATE VIRTUAL TABLE files_tri USING fts5(name, content='files', content_rowid='id', tokenize='trigram');
+                 INSERT INTO files (id, path, name, ext, kind, size, mtime, body)
+                    VALUES (1, '/h/Paperwork/receipt.pdf', 'receipt.pdf', 'pdf', 'pdf', 10, 0,
+                            'Invoice from Cursor. key sk-proj-abcdefghijklmnopqrstuvwx1234');
+                 INSERT INTO files_fts (rowid, name, path_tokens, origin_label, body)
+                    VALUES (1, 'receipt.pdf', ' h Paperwork receipt pdf', '',
+                            'Invoice from Cursor. key sk-proj-abcdefghijklmnopqrstuvwx1234');
+                 INSERT INTO files_tri (rowid, name) VALUES (1, 'receipt.pdf');",
+            )
+            .unwrap();
+            let broken = old.query_row(
+                "SELECT snippet(files_fts, 3, '', '', '…', 18) FROM files_fts WHERE files_fts MATCH 'invoice AND cursor'",
+                [],
+                |r| r.get::<_, String>(0),
+            );
+            assert!(broken.is_err(), "the old schema should reproduce the bug");
+        }
+
+        let conn = open_db(&db).unwrap();
+        assert!(has_column(&conn, "files", "path_tokens").unwrap());
+        let version: i64 = conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
+        let toks: String = conn
+            .query_row("SELECT path_tokens FROM files WHERE id = 1", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(toks, " h Paperwork receipt pdf");
+
+        let q = parse_query("invoice cursor");
+        let hits = search(&conn, &q, 10).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert!(hits[0].snippet.contains("Cursor"));
+        assert!(!hits[0].snippet.contains("sk-proj"), "{}", hits[0].snippet);
+        let leaked: i64 = conn
+            .query_row("SELECT count(*) FROM files_fts WHERE files_fts MATCH 'abcdefghijklmnopqrstuvwx1234'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(leaked, 0);
+        assert_eq!(
+            search(&conn, &parse_query("paperwork receipt"), 10)
+                .unwrap()
+                .len(),
+            1
+        );
+        drop(conn);
+
+        let again = open_db(&db).unwrap();
+        assert_eq!(
+            search(&again, &parse_query("invoice cursor"), 10)
+                .unwrap()
+                .len(),
+            1
+        );
+        again
+            .execute_batch("INSERT INTO files_fts(files_fts) VALUES('integrity-check')")
+            .unwrap();
+    }
+
+    #[test]
+    fn data_dir_and_database_are_private() {
+        let dir = Scratch::new("perms");
+        let data = dir.0.join("share/kura");
+        let db = data.join("index.db");
+        let conn = open_db(&db).unwrap();
+        insert_doc(&conn, "/h/a.pdf", "pdf", "private text");
+        assert_eq!(mode(&data), 0o700);
+        assert_eq!(mode(&db), 0o600);
+        for side in ["index.db-wal", "index.db-shm"] {
+            let p = data.join(side);
+            if p.exists() {
+                assert_eq!(mode(&p), 0o600, "{side}");
+            }
+        }
+        drop(conn);
+
+        fs::set_permissions(&data, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(&db, fs::Permissions::from_mode(0o644)).unwrap();
+        let _conn = open_db(&db).unwrap();
+        assert_eq!(mode(&data), 0o700);
+        assert_eq!(mode(&db), 0o600);
+        let wal = data.join("index.db-wal");
+        if wal.exists() {
+            assert_eq!(mode(&wal), 0o600);
+        }
+    }
+
+    #[test]
+    fn stored_text_is_redacted_on_migration_and_ingest() {
+        let dir = Scratch::new("redact");
+        let conn = open_db(&dir.0.join("kura.db")).unwrap();
+        insert_doc(&conn, "/h/a.pdf", "pdf", "Bearer abcdefghijklmnop1234");
+        conn.execute("PRAGMA user_version = 1", []).unwrap();
+        drop(conn);
+        let conn = open_db(&dir.0.join("kura.db")).unwrap();
+        let stored: String = conn
+            .query_row("SELECT body FROM files", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(stored, "Bearer [redacted]");
+    }
+
+    #[test]
+    fn empty_query_ranks_by_frecency() {
+        let dir = Scratch::new("frecency");
+        let old = dir.write("Docs/old-but-loved.txt", b"a");
+        let new = dir.write("Docs/new-untouched.txt", b"b");
+        let mid = dir.write("Docs/month-old.txt", b"c");
+        set_mtime(&old, 365 * 86400);
+        set_mtime(&new, 60);
+        set_mtime(&mid, 30 * 86400);
+        let mut conn = open_db(&dir.0.join("kura.db")).unwrap();
+        index_roots(&mut conn, &[dir.0.join("Docs")], false, false, &dir.0).unwrap();
+        for _ in 0..6 {
+            record_open(&conn, &old.to_string_lossy()).unwrap();
+        }
+
+        let hits = search(&conn, &parse_query(""), 10).unwrap();
+        let names: Vec<&str> = hits.iter().map(|h| h.name.as_str()).collect();
+        assert_eq!(
+            names,
+            ["old-but-loved.txt", "new-untouched.txt", "month-old.txt"]
+        );
+        assert!(hits.windows(2).all(|w| w[0].score >= w[1].score));
+
+        let top = search(&conn, &parse_query(""), 1).unwrap();
+        assert_eq!(top[0].name, "old-but-loved.txt");
+        let now = now_secs();
+        assert!(frecency(6, now - 365 * 86400, now) > frecency(0, now, now));
+    }
+
+    #[test]
+    fn reindex_prunes_deleted_files_and_hashes_content() {
+        let dir = Scratch::new("prune");
+        let big: Vec<u8> = (0..200_000u32).map(|i| (i % 251) as u8).collect();
+        let keep = dir.write("Downloads/keep.bin", &big);
+        let twin = dir.write("Downloads/sub/twin.bin", &big);
+        let small = dir.write("Downloads/note.txt", b"small note");
+        let doomed = dir.write("Downloads/doomed.txt", b"bye");
+        let outside = "/nonexistent-root/elsewhere.txt";
+
+        let mut conn = open_db(&dir.0.join("kura.db")).unwrap();
+        insert_doc(&conn, outside, "document", "");
+        let first =
+            index_roots(&mut conn, &[dir.0.join("Downloads")], false, false, &dir.0).unwrap();
+        assert_eq!((first.indexed, first.hashed), (4, 4));
+
+        let hash_of = |conn: &Connection, p: &Path| -> String {
+            conn.query_row(
+                "SELECT content_hash FROM files WHERE path = ?1",
+                params![p.to_string_lossy()],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(
+            hash_of(&conn, &keep),
+            blake3::hash(&big[..HASH_HEAD]).to_hex().to_string()
+        );
+        assert_eq!(hash_of(&conn, &keep), hash_of(&conn, &twin));
+        assert_eq!(
+            hash_of(&conn, &small),
+            blake3::hash(b"small note").to_hex().to_string()
+        );
+
+        fs::remove_file(&doomed).unwrap();
+        let second =
+            index_roots(&mut conn, &[dir.0.join("Downloads")], false, false, &dir.0).unwrap();
+        assert_eq!((second.indexed, second.skipped, second.pruned), (0, 3, 1));
+        let count: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM files WHERE path = ?1",
+                params![doomed.to_string_lossy()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 0);
+        assert!(
+            search(&conn, &parse_query("doomed"), 10)
+                .unwrap()
+                .is_empty()
+        );
+        let kept_outside: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM files WHERE path = ?1",
+                params![outside],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(kept_outside, 1);
+        conn.execute_batch("INSERT INTO files_fts(files_fts) VALUES('integrity-check')")
+            .unwrap();
+
+        conn.execute("UPDATE files SET content_hash = ''", [])
+            .unwrap();
+        let third =
+            index_roots(&mut conn, &[dir.0.join("Downloads")], false, false, &dir.0).unwrap();
+        assert_eq!((third.skipped, third.hashed), (3, 3));
+        assert!(!hash_of(&conn, &small).is_empty());
+
+        let dups = find_duplicates(&conn, 64 * 1024).unwrap();
+        assert_eq!(dups.len(), 1);
+        assert_eq!(dups[0].paths.len(), 2);
+        let mine = find_duplicates_for(&conn, &keep.to_string_lossy()).unwrap();
+        assert_eq!(mine, vec![twin.to_string_lossy().to_string()]);
+    }
+
+    #[test]
+    fn root_prefixes_do_not_bleed_into_siblings() {
+        assert!(under_root("/h/Downloads/a.txt", "/h/Downloads"));
+        assert!(under_root("/h/Downloads/a.txt", "/h/Downloads/"));
+        assert!(!under_root("/h/Downloads2/a.txt", "/h/Downloads"));
+        assert!(!under_root("/h/Downloads", "/h/Downloads"));
+    }
+
+    #[test]
+    fn fts_expressions_drop_empty_terms() {
+        assert_eq!(
+            fts_expression(&["invoice".into(), "cursor".into()]).as_deref(),
+            Some("\"invoice\"* AND \"cursor\"*")
+        );
+        assert_eq!(fts_expression(&["\"".into(), "*".into()]), None);
+        assert_eq!(fts_expression(&["a\"b".into()]).as_deref(), Some("\"ab\"*"));
     }
 }
 

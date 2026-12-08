@@ -5,16 +5,18 @@ use futures::channel::mpsc::UnboundedReceiver;
 use gpui::{
     AnyElement, App, Application, AssetSource, Bounds, ClickEvent, ClipboardItem, Context,
     CursorStyle, FocusHandle, FontWeight, HighlightStyle, Hsla, KeyDownEvent, MouseButton,
-    MouseDownEvent, ObjectFit, Pixels, Point, ScrollStrategy, SharedString, StyledText,
-    Subscription, TitlebarOptions, UniformListScrollHandle, Window, WindowBackgroundAppearance,
-    WindowBounds, WindowDecorations, WindowKind, WindowOptions, anchored, deferred, div, img,
-    point, prelude::*, px, relative, rgb, rgba, size, svg, uniform_list,
+    MouseDownEvent, ObjectFit, ScrollStrategy, SharedString, StyledText, Subscription,
+    TitlebarOptions, UnderlineStyle, UniformListScrollHandle, Window, WindowBackgroundAppearance,
+    WindowBounds, WindowDecorations, WindowKind, WindowOptions, deferred, div, img, prelude::*, px,
+    relative, rgb, size, svg, uniform_list,
 };
 use kura_ui::fmt;
-use kura_ui::keys::{Action, Key, KeyCtx, Mods, map_key};
-use kura_ui::protocol::{Hit, Message, Request};
+use kura_ui::keys::{
+    Action, FilterMenu, Key, KeyCtx, MenuAction, Mods, map_key, map_menu_key, menu_step,
+};
+use kura_ui::protocol::{Failure, Hit, Message, Request};
 use kura_ui::state::{GRID_COLS, QueryState, Results, View, ViewChoice, auto_view};
-use kura_ui::theme;
+use kura_ui::theme::{self, Colors, Mode};
 use std::borrow::Cow;
 use std::collections::HashSet;
 use std::ffi::OsStr;
@@ -28,16 +30,21 @@ const LIST_W: f32 = 372.;
 const ROW_H: f32 = 52.;
 const TILE_H: f32 = 172.;
 const RADIUS: f32 = 16.;
+const CAPTION: f32 = 11.;
+const BODY: f32 = 13.;
+const HEADING: f32 = 15.;
+const DISPLAY: f32 = 18.;
 const FLASH: Duration = Duration::from_millis(1800);
 const SANS: &str = "Geist";
 const MONO: &str = "Geist Mono";
 const PLACEHOLDER: &str = "Search files, PDFs, screenshots, WhatsApp, Gmail…";
 
-const HINTS: [(&str, &str); 8] = [
+const HINTS: [(&str, &str); 9] = [
     ("↵", "Open"),
     ("⇧↵", "Folder"),
     ("Space", "Preview"),
     ("Tab", "Grid"),
+    ("⌥T", "Filter"),
     ("⌃C", "Copy"),
     ("⌃D", "Dups"),
     ("⌃⌫", "Trash"),
@@ -69,6 +76,7 @@ const WHEN: [(&str, &str, &str); 5] = [
 const ICON_SEARCH: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="#fff" stroke-width="1.5" stroke-linecap="round"><circle cx="7" cy="7" r="4.75"/><path d="M10.5 10.5 14 14"/></svg>"##;
 const ICON_CLOSE: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="#fff" stroke-width="1.6" stroke-linecap="round"><path d="M4.5 4.5l7 7M11.5 4.5l-7 7"/></svg>"##;
 const ICON_PLUS: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="#fff" stroke-width="1.6" stroke-linecap="round"><path d="M8 3.5v9M3.5 8h9"/></svg>"##;
+const ICON_ALERT: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="#fff" stroke-width="1.5" stroke-linecap="round"><circle cx="8" cy="8" r="6.25"/><path d="M8 4.75v3.75"/><circle cx="8" cy="11.1" r=".4" fill="#fff"/></svg>"##;
 
 struct Icons;
 
@@ -78,6 +86,7 @@ impl AssetSource for Icons {
             "search.svg" => Some(Cow::Borrowed(ICON_SEARCH.as_bytes())),
             "close.svg" => Some(Cow::Borrowed(ICON_CLOSE.as_bytes())),
             "plus.svg" => Some(Cow::Borrowed(ICON_PLUS.as_bytes())),
+            "alert.svg" => Some(Cow::Borrowed(ICON_ALERT.as_bytes())),
             _ => None,
         })
     }
@@ -87,6 +96,7 @@ impl AssetSource for Icons {
             "search.svg".into(),
             "close.svg".into(),
             "plus.svg".into(),
+            "alert.svg".into(),
         ])
     }
 }
@@ -94,6 +104,7 @@ impl AssetSource for Icons {
 #[derive(Clone, Copy)]
 struct Palette {
     surface: Hsla,
+    card: Hsla,
     hairline: Hsla,
     raised: Hsla,
     raised_hi: Hsla,
@@ -103,59 +114,99 @@ struct Palette {
     accent: Hsla,
     accent_wash: Hsla,
     accent_ring: Hsla,
+    text_selection: Hsla,
     scrim: Hsla,
+    well: Hsla,
+    skeleton: Hsla,
+    danger: Hsla,
+    danger_wash: Hsla,
+    danger_ring: Hsla,
 }
 
 impl Palette {
-    fn new(accent: u32) -> Palette {
-        let accent: Hsla = rgb(accent).into();
+    fn new(c: Colors) -> Palette {
+        let h = |x: u32| -> Hsla { rgb(x).into() };
+        let dark = c.mode == Mode::Dark;
+        let fg = h(c.fg);
+        let black = h(0);
+        let accent = h(c.accent);
+        let danger = h(c.danger);
         Palette {
-            surface: rgba(0x101114f0).into(),
-            hairline: rgba(0xffffff14).into(),
-            raised: rgba(0xffffff0d).into(),
-            raised_hi: rgba(0xffffff17).into(),
-            text: rgb(0xededf0).into(),
-            dim: rgba(0xffffff8c).into(),
-            faint: rgba(0xffffff52).into(),
+            surface: h(c.bg).opacity(0.96),
+            card: h(c.surface),
+            hairline: h(c.border).opacity(if dark { 0.7 } else { 0.9 }),
+            raised: fg.opacity(if dark { 0.05 } else { 0.04 }),
+            raised_hi: fg.opacity(if dark { 0.09 } else { 0.07 }),
+            text: fg,
+            dim: h(c.fg_dim),
+            faint: h(c.fg_dim).opacity(0.72),
             accent,
-            accent_wash: accent.opacity(0.16),
-            accent_ring: accent.opacity(0.55),
-            scrim: rgba(0x000000a6).into(),
+            accent_wash: h(c.selection),
+            accent_ring: accent.opacity(0.6),
+            text_selection: accent.opacity(0.3),
+            scrim: black.opacity(if dark { 0.6 } else { 0.28 }),
+            well: if dark {
+                black.opacity(0.28)
+            } else {
+                fg.opacity(0.04)
+            },
+            skeleton: fg.opacity(if dark { 0.07 } else { 0.06 }),
+            danger,
+            danger_wash: danger.opacity(if dark { 0.12 } else { 0.08 }),
+            danger_ring: danger.opacity(0.45),
         }
+    }
+}
+
+fn menu_items(menu: FilterMenu) -> Vec<(&'static str, String, String)> {
+    match menu {
+        FilterMenu::Type => TYPES
+            .iter()
+            .map(|(l, k)| (*l, format!("type:{k}"), format!("kind:{k}")))
+            .collect(),
+        FilterMenu::Source => SOURCES
+            .iter()
+            .map(|(l, k)| (*l, format!("from:{k}"), format!("origin:{k}")))
+            .collect(),
+        FilterMenu::When => WHEN
+            .iter()
+            .map(|(l, r, id)| (*l, r.to_string(), id.to_string()))
+            .collect(),
     }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Menu {
-    Type,
-    Source,
-    When,
+enum Source {
+    Query,
+    Action,
+    Backend,
 }
 
-impl Menu {
-    fn items(self) -> Vec<(&'static str, String, String)> {
-        match self {
-            Menu::Type => TYPES
-                .iter()
-                .map(|(l, k)| (*l, format!("type:{k}"), format!("kind:{k}")))
-                .collect(),
-            Menu::Source => SOURCES
-                .iter()
-                .map(|(l, k)| (*l, format!("from:{k}"), format!("origin:{k}")))
-                .collect(),
-            Menu::When => WHEN
-                .iter()
-                .map(|(l, r, id)| (*l, r.to_string(), id.to_string()))
-                .collect(),
-        }
-    }
+struct Banner {
+    failure: Failure,
+    source: Source,
+}
 
-    fn label(self) -> &'static str {
-        match self {
-            Menu::Type => "Type",
-            Menu::Source => "Source",
-            Menu::When => "When",
-        }
+fn meta_line(hit: &Hit, now: i64) -> String {
+    let mut meta = Vec::with_capacity(3);
+    if !hit.kind.is_empty() && hit.kind != "file" {
+        meta.push(hit.kind.to_uppercase());
+    }
+    meta.push(fmt::human_size(hit.size));
+    let age = fmt::relative_age(hit.mtime, now);
+    if !age.is_empty() {
+        meta.push(age);
+    }
+    meta.join("  ·  ")
+}
+
+fn badge_text(side: f32) -> f32 {
+    if side >= 90. {
+        DISPLAY
+    } else if side >= 60. {
+        HEADING
+    } else {
+        CAPTION
     }
 }
 
@@ -167,14 +218,16 @@ pub struct Finder {
     view_choice: ViewChoice,
     navigating: bool,
     quicklook: bool,
-    menu: Option<(Menu, Point<Pixels>)>,
+    menu: Option<(FilterMenu, usize)>,
     dups: Option<(String, Vec<String>)>,
     dup_req: u64,
     trashed: HashSet<String>,
     flash: Option<SharedString>,
     flash_gen: u64,
+    banner: Option<Banner>,
     backend: Option<Backend>,
     ready: bool,
+    answered: bool,
     scroll: UniformListScrollHandle,
     pal: Palette,
     home: String,
@@ -190,12 +243,12 @@ fn now() -> i64 {
         .unwrap_or(0)
 }
 
-fn accent() -> u32 {
+fn colors() -> Colors {
     let home = std::env::var_os("HOME").map(PathBuf::from);
     let state = std::env::var_os("XDG_STATE_HOME")
         .map(PathBuf::from)
         .filter(|p| p.is_absolute());
-    theme::resolve_accent(home.as_deref(), state.as_deref(), |p| {
+    theme::resolve_colors(home.as_deref(), state.as_deref(), |p| {
         std::fs::read_to_string(p).ok()
     })
 }
@@ -226,10 +279,12 @@ impl Finder {
             trashed: HashSet::new(),
             flash: None,
             flash_gen: 0,
+            banner: None,
             backend: None,
             ready: false,
+            answered: false,
             scroll: UniformListScrollHandle::new(),
-            pal: Palette::new(accent()),
+            pal: Palette::new(colors()),
             home: std::env::var("HOME").unwrap_or_default(),
             closing: false,
             was_active: false,
@@ -254,15 +309,29 @@ impl Finder {
                     }
                     let _ = this.update(cx, |this, cx| {
                         this.backend = None;
-                        if !this.closing {
-                            this.set_flash("kura stopped answering", cx);
+                        let reported = this
+                            .banner
+                            .as_ref()
+                            .is_some_and(|b| b.source == Source::Backend);
+                        if !this.closing && !reported {
+                            let failure = Failure::new(
+                                "Kura stopped answering",
+                                "Close and reopen to search again",
+                            );
+                            this.set_banner(failure, Source::Backend, cx);
                         }
                     });
                 })
                 .detach();
                 self.send_query();
             }
-            Err(_) => self.flash = Some("kura isn't installed".into()),
+            Err(e) => {
+                let failure = Failure::new("Kura isn't installed", e.to_string());
+                self.banner = Some(Banner {
+                    failure,
+                    source: Source::Backend,
+                });
+            }
         }
     }
 
@@ -310,9 +379,20 @@ impl Finder {
                 id,
                 chips,
                 mut hits,
+                error,
             } => {
                 if id != self.query.latest_id() {
                     return;
+                }
+                self.answered = true;
+                match error {
+                    Some(failure) => {
+                        self.banner = Some(Banner {
+                            failure,
+                            source: Source::Query,
+                        })
+                    }
+                    None => self.clear_banner(Source::Query),
                 }
                 let cursor = if self.field.marked.is_some() {
                     0
@@ -334,18 +414,53 @@ impl Finder {
                     cx.notify();
                 }
             }
-            Message::Dups { id, path, paths } => {
+            Message::Dups {
+                id,
+                path,
+                paths,
+                error,
+            } => {
                 if id == self.dup_req {
-                    self.dups = Some((path, paths));
+                    self.flash = None;
+                    match error {
+                        Some(failure) => self.set_banner(failure, Source::Action, cx),
+                        None => self.dups = Some((path, paths)),
+                    }
                     cx.notify();
                 }
             }
-            Message::Error { .. } => self.set_flash("That search didn't parse", cx),
+            Message::Error { failure, fatal } => {
+                let source = if fatal {
+                    Source::Backend
+                } else {
+                    Source::Action
+                };
+                self.set_banner(failure, source, cx);
+            }
             Message::Hello { .. } => {
                 self.ready = true;
                 cx.notify();
             }
             Message::Trashed { .. } => {}
+        }
+    }
+
+    fn set_banner(&mut self, failure: Failure, source: Source, cx: &mut Context<Self>) {
+        if self
+            .banner
+            .as_ref()
+            .is_some_and(|b| b.source == Source::Backend)
+            && source != Source::Backend
+        {
+            return;
+        }
+        self.banner = Some(Banner { failure, source });
+        cx.notify();
+    }
+
+    fn clear_banner(&mut self, source: Source) {
+        if self.banner.as_ref().is_some_and(|b| b.source == source) {
+            self.banner = None;
         }
     }
 
@@ -384,17 +499,18 @@ impl Finder {
             return;
         }
         let key = Key::from_name(&ks.key);
-        if self.menu.is_some() && key == Key::Escape {
-            self.menu = None;
-            cx.stop_propagation();
-            cx.notify();
-            return;
-        }
         let mods = Mods {
             ctrl: m.control,
             shift: m.shift,
             alt: m.alt,
         };
+        if let Some((open, hi)) = self.menu
+            && let Some(act) = map_menu_key(key, mods)
+        {
+            cx.stop_propagation();
+            self.menu_key(open, hi, act, window, cx);
+            return;
+        }
         let ctx = KeyCtx {
             entry_empty: self.field.text.is_empty(),
             cursor_at_start: self.field.cursor() == 0,
@@ -410,8 +526,12 @@ impl Finder {
             if action.is_navigation() {
                 self.navigating = true;
             }
-            self.menu = None;
+            let was_open = self.menu.take().map(|(m, _)| m);
             cx.stop_propagation();
+            if let Action::Filter(menu) = action {
+                self.toggle_menu(menu, was_open, cx);
+                return;
+            }
             self.perform(action, ctx.view, window, cx);
             return;
         }
@@ -422,6 +542,40 @@ impl Finder {
         if self.edit(key, mods, cx) {
             cx.stop_propagation();
         }
+    }
+
+    fn toggle_menu(
+        &mut self,
+        menu: FilterMenu,
+        was_open: Option<FilterMenu>,
+        cx: &mut Context<Self>,
+    ) {
+        self.menu = (was_open != Some(menu) && !self.quicklook).then_some((menu, 0));
+        cx.notify();
+    }
+
+    fn menu_key(
+        &mut self,
+        open: FilterMenu,
+        hi: usize,
+        act: MenuAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let items = menu_items(open);
+        match act {
+            MenuAction::Close => self.menu = None,
+            MenuAction::Choose => {
+                if let Some((_, raw, id)) = items.get(hi.min(items.len().saturating_sub(1))) {
+                    let (raw, id) = (raw.clone(), id.clone());
+                    self.add_filter(&raw, &id, window, cx);
+                    return;
+                }
+            }
+            MenuAction::Switch(d) => self.menu = Some((open.shift(d), 0)),
+            step => self.menu = Some((open, menu_step(hi, items.len(), step))),
+        }
+        cx.notify();
     }
 
     fn edit(&mut self, key: Key, mods: Mods, cx: &mut Context<Self>) -> bool {
@@ -502,6 +656,7 @@ impl Finder {
             Action::QuickLook => {
                 if self.results.current().is_some() {
                     self.quicklook = true;
+                    self.menu = None;
                     cx.notify();
                 }
             }
@@ -516,6 +671,7 @@ impl Finder {
             Action::Trash => self.trash(cx),
             Action::Dups => self.request_dups(cx),
             Action::ClearSearch => {
+                self.clear_banner(Source::Action);
                 self.query.clear();
                 self.field.set(String::new(), 0);
                 self.dups = None;
@@ -531,6 +687,7 @@ impl Finder {
                     cx.notify();
                 }
             }
+            Action::Filter(menu) => self.toggle_menu(menu, None, cx),
         }
     }
 
@@ -637,6 +794,7 @@ impl Finder {
             let ok = task.await;
             let _ = this.update(cx, |this, cx| {
                 if ok {
+                    this.clear_banner(Source::Action);
                     this.trashed.insert(hit.path.clone());
                     this.send(&Request::Trash { path: &hit.path });
                     this.results.hits.retain(|h| h.path != hit.path);
@@ -650,10 +808,11 @@ impl Finder {
                     );
                     this.send_query();
                 } else {
-                    this.set_flash(
-                        &format!("Couldn't move {} to Trash", fmt::clean_line(&hit.name)),
-                        cx,
+                    let failure = Failure::new(
+                        format!("Couldn't move {} to Trash", fmt::clean_line(&hit.name)),
+                        "The file may be read-only or on a drive without a Trash folder",
                     );
+                    this.set_banner(failure, Source::Action, cx);
                 }
             });
         })
@@ -737,7 +896,7 @@ impl Finder {
             .items_center()
             .justify_center()
             .font_family(MONO)
-            .text_size(px((side * 0.26).max(8.5)))
+            .text_size(px(badge_text(side)))
             .font_weight(FontWeight::MEDIUM)
             .text_color(self.pal.dim)
             .child(fmt::kind_badge(kind))
@@ -800,6 +959,7 @@ impl Finder {
                 div()
                     .id(SharedString::from(format!("chip-{id}")))
                     .flex_none()
+                    .max_w(px(200.))
                     .h(px(26.))
                     .pl(px(10.))
                     .pr(px(4.))
@@ -810,12 +970,20 @@ impl Finder {
                     .flex()
                     .items_center()
                     .gap(px(4.))
-                    .text_size(px(12.5))
+                    .text_size(px(BODY))
                     .font_weight(FontWeight::MEDIUM)
-                    .child(label)
+                    .child(
+                        div()
+                            .min_w_0()
+                            .whitespace_nowrap()
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .child(label),
+                    )
                     .child(
                         div()
                             .id(SharedString::from(format!("chip-x-{id}")))
+                            .flex_none()
                             .size(px(18.))
                             .rounded(px(5.))
                             .flex()
@@ -848,7 +1016,7 @@ impl Finder {
                             cx.notify();
                         }),
                     )
-                    .text_size(px(16.5))
+                    .text_size(px(DISPLAY))
                     .line_height(px(24.))
                     .overflow_hidden()
                     .child(SearchText {
@@ -857,17 +1025,29 @@ impl Finder {
                         text_color: pal.text,
                         placeholder_color: pal.faint,
                         caret: pal.accent,
-                        selection: pal.accent.opacity(0.32),
+                        selection: pal.text_selection,
                     }),
             )
             .child(
                 div()
                     .flex_none()
                     .font_family(MONO)
-                    .text_size(px(11.5))
+                    .text_size(px(CAPTION))
                     .text_color(pal.faint)
                     .child(count),
             )
+    }
+
+    fn filter_label(&self, menu: FilterMenu) -> StyledText {
+        let underline = HighlightStyle {
+            underline: Some(UnderlineStyle {
+                color: None,
+                thickness: px(1.),
+                wavy: false,
+            }),
+            ..Default::default()
+        };
+        StyledText::new(menu.label()).with_highlights([(0..1, underline)])
     }
 
     fn render_filters(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -878,7 +1058,7 @@ impl Finder {
             .iter()
             .map(|c| fmt::clean_line(&c.label))
             .collect();
-        let open = self.menu.map(|(m, _)| m);
+        let open = self.menu;
         div()
             .flex_none()
             .h(px(36.))
@@ -886,11 +1066,13 @@ impl Finder {
             .flex()
             .items_center()
             .gap(px(6.))
-            .children(
-                [Menu::Type, Menu::Source, Menu::When]
-                    .into_iter()
-                    .map(|menu| {
-                        let active = open == Some(menu);
+            .children(FilterMenu::ALL.into_iter().map(|menu| {
+                let highlight = open.filter(|(m, _)| *m == menu).map(|(_, hi)| hi);
+                let active = highlight.is_some();
+                div()
+                    .relative()
+                    .flex_none()
+                    .child(
                         div()
                             .id(SharedString::from(format!("add-{}", menu.label())))
                             .h(px(24.))
@@ -906,39 +1088,133 @@ impl Finder {
                             .flex()
                             .items_center()
                             .gap(px(5.))
-                            .text_size(px(12.))
+                            .text_size(px(CAPTION))
+                            .font_weight(FontWeight::MEDIUM)
                             .text_color(if active { pal.text } else { pal.dim })
                             .cursor_pointer()
                             .hover(|s| s.bg(pal.raised).text_color(pal.text))
                             .child(svg().path("plus.svg").size(px(10.)).text_color(pal.dim))
-                            .child(menu.label())
-                            .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
-                                this.menu = match this.menu {
-                                    Some((m, _)) if m == menu => None,
-                                    _ => Some((menu, ev.position() + point(px(-8.), px(14.)))),
-                                };
+                            .child(self.filter_label(menu))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                                let was_open = this.menu.take().map(|(m, _)| m);
+                                this.toggle_menu(menu, was_open, cx);
+                                window.focus(&this.focus);
                                 cx.stop_propagation();
-                                cx.notify();
-                            }))
-                    }),
-            )
+                            })),
+                    )
+                    .when_some(highlight, |d, hi| {
+                        d.child(
+                            div()
+                                .absolute()
+                                .top(px(28.))
+                                .left_0()
+                                .child(deferred(self.render_menu(menu, hi, cx)).with_priority(1)),
+                        )
+                    })
+            }))
             .when(!live.is_empty(), |d| {
                 d.child(div().w(px(1.)).h(px(14.)).mx(px(4.)).bg(pal.hairline))
             })
-            .children(live.into_iter().map(|label| {
+            .child(
                 div()
-                    .h(px(24.))
-                    .px(px(9.))
-                    .rounded(px(12.))
-                    .border_1()
-                    .border_color(pal.hairline)
-                    .border_dashed()
+                    .flex_1()
+                    .min_w_0()
                     .flex()
-                    .items_center()
-                    .text_size(px(12.))
-                    .text_color(pal.dim)
-                    .child(label)
-            }))
+                    .gap(px(6.))
+                    .overflow_hidden()
+                    .children(live.into_iter().map(|label| {
+                        div()
+                            .flex_none()
+                            .h(px(24.))
+                            .px(px(9.))
+                            .rounded(px(12.))
+                            .border_1()
+                            .border_color(pal.hairline)
+                            .border_dashed()
+                            .flex()
+                            .items_center()
+                            .text_size(px(CAPTION))
+                            .text_color(pal.dim)
+                            .child(label)
+                    })),
+            )
+    }
+
+    fn render_banner(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let pal = self.pal;
+        let banner = self.banner.as_ref()?;
+        let message = fmt::clean_line(&banner.failure.message);
+        let detail = fmt::clean_line(&banner.failure.detail);
+        Some(
+            div()
+                .id("banner")
+                .flex_none()
+                .mx(px(12.))
+                .mb(px(8.))
+                .px(px(12.))
+                .py(px(8.))
+                .rounded(px(10.))
+                .bg(pal.danger_wash)
+                .border_1()
+                .border_color(pal.danger_ring)
+                .flex()
+                .items_center()
+                .gap(px(10.))
+                .child(
+                    svg()
+                        .path("alert.svg")
+                        .size(px(15.))
+                        .flex_none()
+                        .text_color(pal.danger),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap(px(1.))
+                        .child(
+                            div()
+                                .text_size(px(BODY))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(pal.text)
+                                .child(message),
+                        )
+                        .when(!detail.is_empty(), |d| {
+                            d.child(
+                                div()
+                                    .font_family(MONO)
+                                    .text_size(px(CAPTION))
+                                    .text_color(pal.dim)
+                                    .whitespace_nowrap()
+                                    .overflow_hidden()
+                                    .text_ellipsis()
+                                    .child(detail),
+                            )
+                        }),
+                )
+                .child(
+                    div()
+                        .id("banner-dismiss")
+                        .flex_none()
+                        .size(px(22.))
+                        .rounded(px(6.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .hover(|s| s.bg(pal.raised_hi))
+                        .child(svg().path("close.svg").size(px(11.)).text_color(pal.dim))
+                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                            this.banner = None;
+                            window.focus(&this.focus);
+                            cx.notify();
+                        })),
+                )
+                .into_any_element(),
+        )
     }
 
     fn render_list(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -1001,10 +1277,10 @@ impl Finder {
                             .min_w_0()
                             .flex()
                             .flex_col()
-                            .gap(px(1.))
+                            .gap(px(2.))
                             .child(
                                 div()
-                                    .text_size(px(13.5))
+                                    .text_size(px(BODY))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(pal.text)
                                     .whitespace_nowrap()
@@ -1017,7 +1293,7 @@ impl Finder {
                                     .flex()
                                     .gap(px(8.))
                                     .font_family(MONO)
-                                    .text_size(px(11.))
+                                    .text_size(px(CAPTION))
                                     .text_color(pal.faint)
                                     .whitespace_nowrap()
                                     .child(
@@ -1035,11 +1311,9 @@ impl Finder {
                     ),
             )
             .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
+                this.select_index(i, cx);
                 if ev.click_count() >= 2 {
-                    this.select_index(i, cx);
                     this.open_selected(window, cx);
-                } else {
-                    this.select_index(i, cx);
                 }
             }))
             .into_any_element()
@@ -1047,22 +1321,106 @@ impl Finder {
 
     fn render_grid(&self, cx: &mut Context<Self>) -> AnyElement {
         let rows = self.results.hits.len().div_ceil(GRID_COLS);
-        uniform_list(
-            "grid",
-            rows,
-            cx.processor(
-                |this: &mut Finder, range: std::ops::Range<usize>, _window, cx| {
-                    range
-                        .map(|r| this.render_grid_row(r, cx))
-                        .collect::<Vec<_>>()
-                },
-            ),
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .child(
+                div().flex_1().min_h_0().child(
+                    uniform_list(
+                        "grid",
+                        rows,
+                        cx.processor(
+                            |this: &mut Finder, range: std::ops::Range<usize>, _window, cx| {
+                                range
+                                    .map(|r| this.render_grid_row(r, cx))
+                                    .collect::<Vec<_>>()
+                            },
+                        ),
+                    )
+                    .track_scroll(self.scroll.clone())
+                    .size_full()
+                    .px(px(13.))
+                    .py(px(8.)),
+                ),
+            )
+            .children(self.render_grid_detail(cx))
+            .into_any_element()
+    }
+
+    fn render_grid_detail(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let pal = self.pal;
+        let hit = self.results.current()?;
+        let folder = fmt::clean_line(&fmt::tilde(&fmt::parent_dir(&hit.path), &self.home));
+        Some(
+            div()
+                .flex_none()
+                .h(px(40.))
+                .px(px(18.))
+                .border_t_1()
+                .border_color(pal.hairline)
+                .flex()
+                .items_center()
+                .gap(px(12.))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .items_baseline()
+                        .gap(px(10.))
+                        .child(
+                            div()
+                                .flex_none()
+                                .max_w(relative(0.5))
+                                .text_size(px(BODY))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(pal.text)
+                                .whitespace_nowrap()
+                                .overflow_hidden()
+                                .text_ellipsis()
+                                .child(self.highlighted(&hit.name, Self::name_ranges(hit))),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .font_family(MONO)
+                                .text_size(px(CAPTION))
+                                .text_color(pal.faint)
+                                .whitespace_nowrap()
+                                .overflow_hidden()
+                                .text_ellipsis()
+                                .child(format!("{}  ·  {folder}", meta_line(hit, now()))),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("grid-preview")
+                        .flex_none()
+                        .h(px(24.))
+                        .px(px(9.))
+                        .rounded(px(12.))
+                        .border_1()
+                        .border_color(pal.hairline)
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .text_size(px(CAPTION))
+                        .text_color(pal.dim)
+                        .cursor_pointer()
+                        .hover(|s| s.bg(pal.raised).text_color(pal.text))
+                        .child(div().font_family(MONO).child("Space"))
+                        .child("Preview")
+                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                            this.quicklook = true;
+                            this.menu = None;
+                            window.focus(&this.focus);
+                            cx.notify();
+                        })),
+                )
+                .into_any_element(),
         )
-        .track_scroll(self.scroll.clone())
-        .size_full()
-        .px(px(13.))
-        .py(px(8.))
-        .into_any_element()
     }
 
     fn render_grid_row(&self, row: usize, cx: &mut Context<Self>) -> AnyElement {
@@ -1109,7 +1467,7 @@ impl Finder {
                                     .min_h_0()
                                     .rounded(px(8.))
                                     .overflow_hidden()
-                                    .bg(rgba(0x00000040))
+                                    .bg(pal.well)
                                     .child(
                                         div()
                                             .absolute()
@@ -1123,7 +1481,8 @@ impl Finder {
                             .child(
                                 div()
                                     .px(px(3.))
-                                    .text_size(px(11.5))
+                                    .text_size(px(CAPTION))
+                                    .font_weight(FontWeight::MEDIUM)
                                     .text_color(if selected { pal.text } else { pal.dim })
                                     .whitespace_nowrap()
                                     .overflow_hidden()
@@ -1146,15 +1505,7 @@ impl Finder {
         let Some(hit) = self.results.current() else {
             return div().flex_1().into_any_element();
         };
-        let mut meta = Vec::with_capacity(3);
-        if !hit.kind.is_empty() && hit.kind != "other" {
-            meta.push(hit.kind.to_uppercase());
-        }
-        meta.push(fmt::human_size(hit.size));
-        let age = fmt::relative_age(hit.mtime, now());
-        if !age.is_empty() {
-            meta.push(age);
-        }
+        let meta = meta_line(hit, now());
         let origin = hit.origin.as_ref().filter(|o| !o.label.is_empty());
         let linked = origin
             .and_then(|o| o.url.as_deref())
@@ -1193,7 +1544,7 @@ impl Finder {
                     .h(px(210.))
                     .rounded(px(12.))
                     .overflow_hidden()
-                    .bg(rgba(0x0000004d))
+                    .bg(pal.well)
                     .border_1()
                     .border_color(pal.hairline)
                     .flex()
@@ -1203,7 +1554,8 @@ impl Finder {
             )
             .child(
                 div()
-                    .text_size(px(15.))
+                    .text_size(px(HEADING))
+                    .line_height(px(20.))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(pal.text)
                     .line_clamp(2)
@@ -1218,9 +1570,9 @@ impl Finder {
                     .child(
                         div()
                             .font_family(MONO)
-                            .text_size(px(11.5))
+                            .text_size(px(CAPTION))
                             .text_color(pal.dim)
-                            .child(meta.join("  ·  ")),
+                            .child(meta),
                     )
                     .when_some(origin, |d, o| {
                         d.child(
@@ -1234,7 +1586,7 @@ impl Finder {
                                 .bg(pal.raised)
                                 .flex()
                                 .items_center()
-                                .text_size(px(11.))
+                                .text_size(px(CAPTION))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(pal.dim)
                                 .child(format!("from {}", fmt::clean_line(&o.label)))
@@ -1255,7 +1607,7 @@ impl Finder {
             .child(
                 div()
                     .font_family(MONO)
-                    .text_size(px(11.5))
+                    .text_size(px(CAPTION))
                     .text_color(pal.faint)
                     .whitespace_nowrap()
                     .overflow_hidden()
@@ -1268,8 +1620,8 @@ impl Finder {
             .when(!snippet.is_empty(), |d| {
                 d.child(
                     div()
-                        .text_size(px(12.5))
-                        .line_height(px(18.))
+                        .text_size(px(BODY))
+                        .line_height(px(19.))
                         .text_color(pal.dim)
                         .line_clamp(4)
                         .child(self.highlighted(snippet, body_ranges)),
@@ -1289,7 +1641,7 @@ impl Finder {
                         .pt(px(4.))
                         .child(
                             div()
-                                .text_size(px(11.5))
+                                .text_size(px(CAPTION))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(pal.text)
                                 .child(head),
@@ -1297,7 +1649,7 @@ impl Finder {
                         .children(others.into_iter().take(5).map(|p| {
                             div()
                                 .font_family(MONO)
-                                .text_size(px(11.))
+                                .text_size(px(CAPTION))
                                 .text_color(pal.faint)
                                 .whitespace_nowrap()
                                 .overflow_hidden()
@@ -1309,10 +1661,80 @@ impl Finder {
             .into_any_element()
     }
 
+    fn render_skeleton(&self) -> AnyElement {
+        let pal = self.pal;
+        let bar = move |w: f32, h: f32| {
+            div()
+                .w(relative(w))
+                .h(px(h))
+                .rounded(px(h / 2.))
+                .bg(pal.skeleton)
+        };
+        const WIDTHS: [f32; 7] = [0.72, 0.55, 0.64, 0.48, 0.7, 0.58, 0.5];
+        div()
+            .size_full()
+            .flex()
+            .child(
+                div()
+                    .flex_none()
+                    .w(px(LIST_W))
+                    .h_full()
+                    .py(px(6.))
+                    .border_r_1()
+                    .border_color(pal.hairline)
+                    .children(WIDTHS.iter().map(move |w| {
+                        div()
+                            .h(px(ROW_H))
+                            .px(px(17.))
+                            .flex()
+                            .items_center()
+                            .gap(px(11.))
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .size(px(34.))
+                                    .rounded(px(8.))
+                                    .bg(pal.skeleton),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(7.))
+                                    .child(bar(*w, 10.))
+                                    .child(bar(w * 0.6, 8.)),
+                            )
+                    })),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .p(px(18.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(12.))
+                    .child(
+                        div()
+                            .flex_none()
+                            .h(px(210.))
+                            .rounded(px(12.))
+                            .bg(pal.skeleton),
+                    )
+                    .child(bar(0.62, 14.))
+                    .child(bar(0.38, 10.))
+                    .child(bar(0.5, 10.)),
+            )
+            .into_any_element()
+    }
+
     fn render_empty(&self) -> AnyElement {
         let pal = self.pal;
-        let (title, sub) = if !self.ready && self.backend.is_some() {
-            ("", "")
+        let (title, sub) = if self.banner.is_some() {
+            (
+                "Results unavailable",
+                "The message above says what went wrong",
+            )
         } else if self.query.is_blank() {
             (
                 "Nothing indexed yet",
@@ -1330,12 +1752,12 @@ impl Finder {
             .gap(px(6.))
             .child(
                 div()
-                    .text_size(px(14.))
+                    .text_size(px(HEADING))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(pal.dim)
                     .child(title),
             )
-            .child(div().text_size(px(12.)).text_color(pal.faint).child(sub))
+            .child(div().text_size(px(BODY)).text_color(pal.faint).child(sub))
             .into_any_element()
     }
 
@@ -1351,9 +1773,13 @@ impl Finder {
             .flex()
             .items_center()
             .justify_between()
-            .text_size(px(11.))
+            .gap(px(12.))
+            .text_size(px(CAPTION))
             .child(
                 div()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
                     .flex()
                     .items_center()
                     .gap(px(12.))
@@ -1364,6 +1790,7 @@ impl Finder {
                             label
                         };
                         div()
+                            .flex_none()
                             .flex()
                             .items_center()
                             .gap(px(5.))
@@ -1376,7 +1803,7 @@ impl Finder {
                                     .flex()
                                     .items_center()
                                     .font_family(MONO)
-                                    .text_size(px(10.))
+                                    .text_size(px(CAPTION))
                                     .text_color(pal.dim)
                                     .child(*k),
                             )
@@ -1384,29 +1811,37 @@ impl Finder {
                     })),
             )
             .when_some(self.flash.clone(), |d, msg| {
-                d.child(div().text_color(pal.text).child(msg))
+                d.child(div().flex_none().text_color(pal.text).child(msg))
             })
     }
 
-    fn render_menu(&self, menu: Menu, at: Point<Pixels>, cx: &mut Context<Self>) -> AnyElement {
+    fn render_menu(
+        &self,
+        menu: FilterMenu,
+        highlight: usize,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let pal = self.pal;
-        deferred(
-            anchored().position(at).child(
-                div()
-                    .id("menu")
-                    .occlude()
-                    .min_w(px(168.))
-                    .p(px(5.))
-                    .rounded(px(12.))
-                    .bg(rgb(0x1b1c20))
-                    .border_1()
-                    .border_color(pal.hairline)
-                    .shadow_lg()
-                    .flex()
-                    .flex_col()
-                    .gap(px(1.))
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .children(menu.items().into_iter().map(|(label, raw, id)| {
+        div()
+            .id("menu")
+            .occlude()
+            .min_w(px(176.))
+            .p(px(5.))
+            .rounded(px(12.))
+            .bg(pal.card)
+            .border_1()
+            .border_color(pal.hairline)
+            .shadow_lg()
+            .flex()
+            .flex_col()
+            .gap(px(1.))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .children(
+                menu_items(menu)
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, (label, raw, id))| {
+                        let lit = i == highlight;
                         div()
                             .id(SharedString::from(format!("menu-{id}")))
                             .h(px(28.))
@@ -1414,19 +1849,27 @@ impl Finder {
                             .rounded(px(7.))
                             .flex()
                             .items_center()
-                            .text_size(px(12.5))
+                            .text_size(px(BODY))
                             .text_color(pal.text)
                             .cursor_pointer()
-                            .hover(|s| s.bg(pal.accent_wash))
+                            .when(lit, |d| d.bg(pal.accent_wash))
                             .child(label)
+                            .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                                if *hovered
+                                    && let Some((m, hi)) = this.menu.as_mut()
+                                    && *m == menu
+                                    && *hi != i
+                                {
+                                    *hi = i;
+                                    cx.notify();
+                                }
+                            }))
                             .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                                 this.add_filter(&raw, &id, window, cx);
                             }))
-                    })),
-            ),
-        )
-        .with_priority(1)
-        .into_any_element()
+                    }),
+            )
+            .into_any_element()
     }
 
     fn render_quicklook(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -1457,7 +1900,7 @@ impl Finder {
                     .h(px(WIN_H * 0.82))
                     .p(px(14.))
                     .rounded(px(14.))
-                    .bg(rgb(0x16171b))
+                    .bg(pal.card)
                     .border_1()
                     .border_color(pal.hairline)
                     .shadow_lg()
@@ -1471,7 +1914,7 @@ impl Finder {
                             .min_h_0()
                             .rounded(px(10.))
                             .overflow_hidden()
-                            .bg(rgba(0x00000066))
+                            .bg(pal.well)
                             .flex()
                             .items_center()
                             .justify_center()
@@ -1482,7 +1925,7 @@ impl Finder {
                                     d.items_start().justify_start().p(px(16.)).child(
                                         div()
                                             .font_family(MONO)
-                                            .text_size(px(12.5))
+                                            .text_size(px(BODY))
                                             .line_height(px(19.))
                                             .text_color(pal.dim)
                                             .child(
@@ -1506,7 +1949,7 @@ impl Finder {
                             .child(
                                 div()
                                     .min_w_0()
-                                    .text_size(px(13.5))
+                                    .text_size(px(BODY))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(pal.text)
                                     .whitespace_nowrap()
@@ -1518,12 +1961,9 @@ impl Finder {
                                 div()
                                     .flex_none()
                                     .font_family(MONO)
-                                    .text_size(px(11.))
+                                    .text_size(px(CAPTION))
                                     .text_color(pal.faint)
-                                    .child(format!(
-                                        "{}  ·  Space to close",
-                                        fmt::human_size(hit.size)
-                                    )),
+                                    .child(format!("{}  ·  Space to close", meta_line(hit, now()))),
                             ),
                     ),
             )
@@ -1546,7 +1986,7 @@ fn fallback_badge(pal: Palette, kind: &str, side: f32) -> AnyElement {
                 .items_center()
                 .justify_center()
                 .font_family(MONO)
-                .text_size(px((side * 0.26).max(8.5)))
+                .text_size(px(badge_text(side)))
                 .text_color(pal.dim)
                 .child(fmt::kind_badge(kind)),
         )
@@ -1564,13 +2004,13 @@ impl gpui::Render for Finder {
         let pal = self.pal;
         let view = self.current_view();
         let has_hits = !self.results.hits.is_empty();
-        let body = if !has_hits {
+        let loading = self.backend.is_some() && !self.answered && self.banner.is_none();
+        let body = if loading {
+            self.render_skeleton()
+        } else if !has_hits {
             self.render_empty()
         } else if view == View::Grid {
-            div()
-                .size_full()
-                .child(self.render_grid(cx))
-                .into_any_element()
+            self.render_grid(cx)
         } else {
             div()
                 .size_full()
@@ -1587,7 +2027,7 @@ impl gpui::Render for Finder {
                 .child(self.render_preview(cx))
                 .into_any_element()
         };
-        let menu = self.menu.map(|(m, at)| self.render_menu(m, at, cx));
+        let banner = self.render_banner(cx);
         let quicklook = self.quicklook.then(|| self.render_quicklook(cx));
 
         div()
@@ -1607,7 +2047,7 @@ impl gpui::Render for Finder {
             .relative()
             .size_full()
             .font_family(SANS)
-            .text_size(px(13.5))
+            .text_size(px(BODY))
             .text_color(pal.text)
             .bg(pal.surface)
             .rounded(px(RADIUS))
@@ -1618,10 +2058,10 @@ impl gpui::Render for Finder {
             .flex_col()
             .child(self.render_search(cx))
             .child(self.render_filters(cx))
+            .children(banner)
             .child(div().flex_none().h(px(1.)).bg(pal.hairline))
             .child(div().flex_1().min_h_0().child(body))
             .child(self.render_footer())
-            .children(menu)
             .children(quicklook)
     }
 }

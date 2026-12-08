@@ -1,6 +1,7 @@
 mod index;
 mod origin;
 mod query;
+mod redact;
 mod serve;
 mod thumb;
 
@@ -47,6 +48,11 @@ fn human_size(bytes: u64) -> String {
     }
 }
 
+fn fail(what: &str, err: impl std::fmt::Display) -> ! {
+    eprintln!("kura: couldn't {what}: {err}");
+    std::process::exit(1);
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let cmd = args.first().map(String::as_str).unwrap_or("help");
@@ -61,27 +67,32 @@ fn main() {
                 .iter()
                 .skip(1)
                 .filter(|a| !a.starts_with('-'))
-                .map(PathBuf::from)
+                .map(|a| std::path::absolute(a).unwrap_or_else(|_| PathBuf::from(a)))
                 .collect();
             let roots = if custom_roots.is_empty() {
                 default_roots(&home)
             } else {
                 custom_roots
             };
-            let mut conn = open_db(&db_path).expect("open kura db");
-            let (indexed, skipped) =
-                index_roots(&mut conn, &roots, include_hidden, with_ocr, &home)
-                    .expect("index failed");
+            let mut conn = open_db(&db_path).unwrap_or_else(|e| fail("open the index", e));
+            let stats = index_roots(&mut conn, &roots, include_hidden, with_ocr, &home)
+                .unwrap_or_else(|e| fail("index", e));
             println!(
                 "{}",
-                serde_json::json!({ "indexed": indexed, "skipped": skipped, "db": db_path })
+                serde_json::json!({
+                    "indexed": stats.indexed,
+                    "skipped": stats.skipped,
+                    "pruned": stats.pruned,
+                    "hashed": stats.hashed,
+                    "db": db_path,
+                })
             );
         }
         "search" | "kuwai" => {
             let qtext = args.iter().skip(1).cloned().collect::<Vec<_>>().join(" ");
             let parsed = parse_query(&qtext);
-            let conn = open_db(&db_path).expect("open kura db");
-            let hits = search(&conn, &parsed, 15).expect("search failed");
+            let conn = open_db(&db_path).unwrap_or_else(|e| fail("open the index", e));
+            let hits = search(&conn, &parsed, 15).unwrap_or_else(|e| fail("search", e));
             if cmd == "kuwai" {
                 let exe = std::env::current_exe()
                     .map(|p| p.to_string_lossy().to_string())
@@ -132,8 +143,9 @@ fn main() {
             }
         }
         "dups" => {
-            let conn = open_db(&db_path).expect("open kura db");
-            let dups = find_duplicates(&conn, 64 * 1024).expect("dups failed");
+            let conn = open_db(&db_path).unwrap_or_else(|e| fail("open the index", e));
+            let dups =
+                find_duplicates(&conn, 64 * 1024).unwrap_or_else(|e| fail("find duplicates", e));
             println!("{}", serde_json::to_string_pretty(&dups).unwrap());
         }
         _ => {

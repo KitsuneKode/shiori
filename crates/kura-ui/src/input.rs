@@ -1,10 +1,13 @@
 use crate::app::Finder;
 use gpui::{
-    App, Bounds, Context, ElementId, ElementInputHandler, Entity, EntityInputHandler,
+    App, Bounds, ContentMask, Context, ElementId, ElementInputHandler, Entity, EntityInputHandler,
     GlobalElementId, Hsla, IntoElement, LayoutId, PaintQuad, Pixels, Point, ShapedLine,
     SharedString, Style, TextRun, UTF16Selection, UnderlineStyle, Window, fill, point, px,
     relative, size,
 };
+use kura_ui::state::reveal_scroll;
+
+const CARET_PAD: f32 = 12.;
 use std::ops::Range;
 
 #[derive(Default)]
@@ -15,6 +18,7 @@ pub struct Field {
     pub marked: Option<Range<usize>>,
     pub layout: Option<ShapedLine>,
     pub bounds: Option<Bounds<Pixels>>,
+    pub scroll_x: Pixels,
 }
 
 impl Field {
@@ -208,7 +212,7 @@ impl Field {
         if self.text.is_empty() {
             return 0;
         }
-        line.closest_index_for_x(p.x - bounds.left())
+        line.closest_index_for_x(p.x - bounds.left() + self.scroll_x)
             .min(self.text.len())
     }
 }
@@ -306,9 +310,10 @@ impl EntityInputHandler for Finder {
     ) -> Option<Bounds<Pixels>> {
         let line = self.field.layout.as_ref()?;
         let r = self.field.range_from_utf16(&range);
+        let left = bounds.left() - self.field.scroll_x;
         Some(Bounds::from_corners(
-            point(bounds.left() + line.x_for_index(r.start), bounds.top()),
-            point(bounds.left() + line.x_for_index(r.end), bounds.bottom()),
+            point(left + line.x_for_index(r.start), bounds.top()),
+            point(left + line.x_for_index(r.end), bounds.bottom()),
         ))
     }
 
@@ -320,7 +325,7 @@ impl EntityInputHandler for Finder {
     ) -> Option<usize> {
         let local = self.field.bounds?.localize(&p)?;
         let line = self.field.layout.as_ref()?;
-        let idx = line.index_for_x(p.x - local.x)?;
+        let idx = line.index_for_x(p.x - local.x + self.field.scroll_x)?;
         Some(self.field.utf16_at_utf8(idx))
     }
 }
@@ -338,6 +343,7 @@ pub struct Prepaint {
     line: Option<ShapedLine>,
     caret: Option<PaintQuad>,
     selection: Option<PaintQuad>,
+    scroll_x: Pixels,
 }
 
 impl IntoElement for SearchText {
@@ -431,31 +437,42 @@ impl gpui::Element for SearchText {
         let line = window
             .text_system()
             .shape_line(shown, font_size, &runs, None);
+        let caret_x = if empty {
+            px(0.)
+        } else {
+            line.x_for_index(f.cursor())
+        };
+        let scroll_x = if empty {
+            px(0.)
+        } else {
+            px(reveal_scroll(
+                f.scroll_x.into(),
+                caret_x.into(),
+                line.width.into(),
+                bounds.size.width.into(),
+                CARET_PAD,
+            ))
+        };
+        let left = bounds.left() - scroll_x;
         let (selection, caret) = if f.sel.is_empty() {
-            let x = if empty {
-                px(0.)
-            } else {
-                line.x_for_index(f.cursor())
-            };
+            let at = point(left + caret_x, bounds.top() + px(1.));
             (
                 None,
                 Some(fill(
-                    Bounds::new(
-                        point(bounds.left() + x, bounds.top() + px(1.)),
-                        size(px(1.5), bounds.size.height - px(2.)),
-                    ),
+                    Bounds::new(at, size(px(1.5), bounds.size.height - px(2.))),
                     self.caret,
                 )),
             )
         } else {
-            let a = point(bounds.left() + line.x_for_index(f.sel.start), bounds.top());
-            let b = point(bounds.left() + line.x_for_index(f.sel.end), bounds.bottom());
+            let a = point(left + line.x_for_index(f.sel.start), bounds.top());
+            let b = point(left + line.x_for_index(f.sel.end), bounds.bottom());
             (Some(fill(Bounds::from_corners(a, b), self.selection)), None)
         };
         Prepaint {
             line: Some(line),
             caret,
             selection,
+            scroll_x,
         }
     }
 
@@ -475,22 +492,27 @@ impl gpui::Element for SearchText {
             ElementInputHandler::new(bounds, self.view.clone()),
             cx,
         );
-        if let Some(sel) = prepaint.selection.take() {
-            window.paint_quad(sel);
-        }
         let Some(line) = prepaint.line.take() else {
             return;
         };
-        let _ = line.paint(bounds.origin, window.line_height(), window, cx);
-        if focus.is_focused(window)
-            && let Some(caret) = prepaint.caret.take()
-        {
-            window.paint_quad(caret);
-        }
+        let scroll_x = prepaint.scroll_x;
+        window.with_content_mask(Some(ContentMask { bounds }), |window| {
+            if let Some(sel) = prepaint.selection.take() {
+                window.paint_quad(sel);
+            }
+            let origin = point(bounds.left() - scroll_x, bounds.top());
+            let _ = line.paint(origin, window.line_height(), window, cx);
+            if focus.is_focused(window)
+                && let Some(caret) = prepaint.caret.take()
+            {
+                window.paint_quad(caret);
+            }
+        });
         let text_shown = !self.view.read(cx).field.text.is_empty();
         self.view.update(cx, |v, _| {
             v.field.layout = text_shown.then_some(line);
             v.field.bounds = Some(bounds);
+            v.field.scroll_x = scroll_x;
         });
     }
 }

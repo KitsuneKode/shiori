@@ -53,6 +53,23 @@ pub struct Hit {
     pub score: f64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
+pub struct Failure {
+    #[serde(default)]
+    pub message: String,
+    #[serde(default)]
+    pub detail: String,
+}
+
+impl Failure {
+    pub fn new(message: impl Into<String>, detail: impl Into<String>) -> Failure {
+        Failure {
+            message: message.into(),
+            detail: detail.into(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Message {
     Hello {
@@ -63,6 +80,7 @@ pub enum Message {
         id: u64,
         chips: Vec<Chip>,
         hits: Vec<Hit>,
+        error: Option<Failure>,
     },
     Thumb {
         id: u64,
@@ -73,13 +91,15 @@ pub enum Message {
         id: u64,
         path: String,
         paths: Vec<String>,
+        error: Option<Failure>,
     },
     Trashed {
         path: String,
         removed: bool,
     },
     Error {
-        message: String,
+        failure: Failure,
+        fatal: bool,
     },
 }
 
@@ -92,6 +112,8 @@ enum Tagged {
         chips: Vec<Chip>,
         #[serde(default)]
         hits: Vec<Hit>,
+        #[serde(default)]
+        error: Option<Failure>,
     },
     Thumb {
         id: u64,
@@ -105,6 +127,8 @@ enum Tagged {
         path: String,
         #[serde(default)]
         paths: Vec<String>,
+        #[serde(default)]
+        error: Option<Failure>,
     },
     Trashed {
         path: String,
@@ -114,6 +138,10 @@ enum Tagged {
     Error {
         #[serde(default)]
         message: String,
+        #[serde(default)]
+        detail: String,
+        #[serde(default)]
+        fatal: bool,
     },
 }
 
@@ -131,11 +159,38 @@ pub fn parse_line(line: &str) -> Option<Message> {
     }
     if let Ok(tagged) = serde_json::from_str::<Tagged>(line) {
         return Some(match tagged {
-            Tagged::Result { id, chips, hits } => Message::Result { id, chips, hits },
+            Tagged::Result {
+                id,
+                chips,
+                hits,
+                error,
+            } => Message::Result {
+                id,
+                chips,
+                hits,
+                error,
+            },
             Tagged::Thumb { id, hit_id, file } => Message::Thumb { id, hit_id, file },
-            Tagged::Dups { id, path, paths } => Message::Dups { id, path, paths },
+            Tagged::Dups {
+                id,
+                path,
+                paths,
+                error,
+            } => Message::Dups {
+                id,
+                path,
+                paths,
+                error,
+            },
             Tagged::Trashed { path, removed } => Message::Trashed { path, removed },
-            Tagged::Error { message } => Message::Error { message },
+            Tagged::Error {
+                message,
+                detail,
+                fatal,
+            } => Message::Error {
+                failure: Failure { message, detail },
+                fatal,
+            },
         });
     }
     serde_json::from_str::<Hello>(line)
@@ -200,9 +255,16 @@ mod tests {
     #[test]
     fn parses_result_with_and_without_origin() {
         let line = r#"{"op":"result","id":7,"chips":[{"id":"kind:pdf","kind":"kind","label":"Type: pdf","raw":"pdfs","span":[0,4]}],"hits":[{"id":3,"path":"/h/a.pdf","name":"a.pdf","kind":"pdf","mime":"application/pdf","size":10,"mtime":5,"origin_label":"WhatsApp","origin":{"kind":"whatsapp","label":"WhatsApp"},"match":{"field":"name","ranges":[[0,1]]},"thumb":null,"snippet":"","score":1.5},{"id":4,"path":"/h/b","name":"b","kind":"other","mime":"","size":0,"mtime":0,"origin_label":"","match":{"field":"path","ranges":[]},"thumb":"/t.png","snippet":"x","score":0.0}]}"#;
-        let Some(Message::Result { id, chips, hits }) = parse_line(line) else {
+        let Some(Message::Result {
+            id,
+            chips,
+            hits,
+            error,
+        }) = parse_line(line)
+        else {
             panic!("not a result");
         };
+        assert_eq!(error, None);
         assert_eq!(id, 7);
         assert_eq!(chips[0].id, "kind:pdf");
         assert_eq!(chips[0].span, [0, 4]);
@@ -231,13 +293,24 @@ mod tests {
             Some(Message::Dups {
                 id: 3,
                 path: "/a".into(),
-                paths: vec!["/a".into(), "/b".into()]
+                paths: vec!["/a".into(), "/b".into()],
+                error: None
             })
         );
         assert_eq!(
             parse_line(r#"{"op":"error","message":"bad"}"#),
             Some(Message::Error {
-                message: "bad".into()
+                failure: Failure::new("bad", ""),
+                fatal: false
+            })
+        );
+        assert_eq!(
+            parse_line(
+                r#"{"op":"error","message":"Couldn't open the index","detail":"disk I/O error","fatal":true}"#
+            ),
+            Some(Message::Error {
+                failure: Failure::new("Couldn't open the index", "disk I/O error"),
+                fatal: true
             })
         );
         assert_eq!(parse_line("not json"), None);
@@ -270,6 +343,20 @@ mod tests {
         let t: serde_json::Value =
             serde_json::from_str(Request::Trash { path: "/a" }.to_line().trim()).unwrap();
         assert_eq!(t, serde_json::json!({"op":"trash","path":"/a"}));
+    }
+
+    #[test]
+    fn parses_query_failures_as_results_with_an_error() {
+        let line = r#"{"op":"result","id":5,"chips":[],"hits":[],"error":{"message":"Couldn't search the index","detail":"SQL logic error"}}"#;
+        assert_eq!(
+            parse_line(line),
+            Some(Message::Result {
+                id: 5,
+                chips: vec![],
+                hits: vec![],
+                error: Some(Failure::new("Couldn't search the index", "SQL logic error")),
+            })
+        );
     }
 
     #[test]
