@@ -36,14 +36,22 @@ fn tokenize(input: &str) -> Vec<Token<'_>> {
     for (idx, ch) in input.char_indices() {
         if ch.is_whitespace() {
             if let Some(s) = start.take() {
-                out.push(Token { raw: &input[s..idx], start: s, end: idx });
+                out.push(Token {
+                    raw: &input[s..idx],
+                    start: s,
+                    end: idx,
+                });
             }
         } else if start.is_none() {
             start = Some(idx);
         }
     }
     if let Some(s) = start {
-        out.push(Token { raw: &input[s..], start: s, end: input.len() });
+        out.push(Token {
+            raw: &input[s..],
+            start: s,
+            end: input.len(),
+        });
     }
     out
 }
@@ -125,55 +133,58 @@ pub fn parse_query_at_filtered(
         let low = raw.to_ascii_lowercase();
 
         if let Some(val) = low.strip_prefix("type:")
-            && let Some(k) = map_kind(val) {
-                let id = format!("kind:{k}");
-                if !is_removed(&id) && !out.kinds.iter().any(|x| x == k) {
-                    out.kinds.push(k.into());
-                    out.chips.push(Chip {
-                        id,
-                        kind: "kind",
-                        label: format!("Type: {k}"),
-                        raw: raw.into(),
-                        span: [tok.start, tok.end],
-                    });
-                }
-                i += 1;
-                continue;
+            && let Some(k) = map_kind(val)
+        {
+            let id = format!("kind:{k}");
+            if !is_removed(&id) && !out.kinds.iter().any(|x| x == k) {
+                out.kinds.push(k.into());
+                out.chips.push(Chip {
+                    id,
+                    kind: "kind",
+                    label: format!("Type: {k}"),
+                    raw: raw.into(),
+                    span: [tok.start, tok.end],
+                });
             }
+            i += 1;
+            continue;
+        }
 
         if let Some(val) = low.strip_prefix("from:")
-            && !val.is_empty() {
-                let id = format!("origin:{val}");
-                if !is_removed(&id) {
-                    out.origin = Some(val.into());
-                    out.chips.push(Chip {
-                        id,
-                        kind: "origin",
-                        label: format!("From: {}", &raw[5..]),
-                        raw: raw.into(),
-                        span: [tok.start, tok.end],
-                    });
-                }
-                i += 1;
-                continue;
+            && !val.is_empty()
+        {
+            let id = format!("origin:{val}");
+            if !is_removed(&id) {
+                out.origin = Some(val.into());
+                out.chips.push(Chip {
+                    id,
+                    kind: "origin",
+                    label: format!("From: {}", &raw[5..]),
+                    raw: raw.into(),
+                    span: [tok.start, tok.end],
+                });
             }
+            i += 1;
+            continue;
+        }
 
         if let Some(val) = low.strip_prefix("in:")
-            && !val.is_empty() {
-                let id = format!("folder:{val}");
-                if !is_removed(&id) {
-                    out.folder = Some(val.into());
-                    out.chips.push(Chip {
-                        id,
-                        kind: "folder",
-                        label: format!("In: {}", &raw[3..]),
-                        raw: raw.into(),
-                        span: [tok.start, tok.end],
-                    });
-                }
-                i += 1;
-                continue;
+            && !val.is_empty()
+        {
+            let id = format!("folder:{val}");
+            if !is_removed(&id) {
+                out.folder = Some(val.into());
+                out.chips.push(Chip {
+                    id,
+                    kind: "folder",
+                    label: format!("In: {}", &raw[3..]),
+                    raw: raw.into(),
+                    span: [tok.start, tok.end],
+                });
             }
+            i += 1;
+            continue;
+        }
 
         if low == "hidden" || low == "dotfiles" || low == "--hidden" {
             let id = "scope:hidden".to_string();
@@ -238,14 +249,27 @@ pub fn parse_query_at_filtered(
             let next = next_tok.raw.to_ascii_lowercase();
             if let Some(month) = map_month(&next) {
                 let year = if month > today.format("%m").to_string().parse::<u32>().unwrap_or(12) {
-                    today.format("%Y").to_string().parse::<i32>().unwrap_or(2026) - 1
+                    today
+                        .format("%Y")
+                        .to_string()
+                        .parse::<i32>()
+                        .unwrap_or(2026)
+                        - 1
                 } else {
-                    today.format("%Y").to_string().parse::<i32>().unwrap_or(2026)
+                    today
+                        .format("%Y")
+                        .to_string()
+                        .parse::<i32>()
+                        .unwrap_or(2026)
                 };
                 if let Some(start) = NaiveDate::from_ymd_opt(year, month, 1) {
                     let id = format!("date:month-{month}");
                     if !is_removed(&id) {
-                        let (ny, nm) = if month == 12 { (year + 1, 1) } else { (year, month + 1) };
+                        let (ny, nm) = if month == 12 {
+                            (year + 1, 1)
+                        } else {
+                            (year, month + 1)
+                        };
                         let end = NaiveDate::from_ymd_opt(ny, nm, 1).unwrap_or(start);
                         out.after_epoch = Local
                             .from_local_datetime(&start.and_hms_opt(0, 0, 0).unwrap())
@@ -381,48 +405,58 @@ pub fn parse_query_at_filtered(
         }
 
         if let Some(rest) = low.strip_prefix('>')
-            && let Some(bytes) = parse_size_bytes(rest) {
-                let id = format!("size:min-{bytes}");
-                if !is_removed(&id) {
-                    out.min_bytes = Some(bytes);
-                    out.chips.push(Chip {
-                        id,
-                        kind: "size",
-                        label: format!("> {rest}"),
-                        raw: raw.into(),
-                        span: [tok.start, tok.end],
-                    });
-                }
-                i += 1;
-                continue;
+            && let Some(bytes) = parse_size_bytes(rest)
+        {
+            let id = format!("size:min-{bytes}");
+            if !is_removed(&id) {
+                out.min_bytes = Some(bytes);
+                out.chips.push(Chip {
+                    id,
+                    kind: "size",
+                    label: format!("> {rest}"),
+                    raw: raw.into(),
+                    span: [tok.start, tok.end],
+                });
             }
+            i += 1;
+            continue;
+        }
 
         if let Some(rest) = low.strip_prefix('<')
-            && let Some(bytes) = parse_size_bytes(rest) {
-                let id = format!("size:max-{bytes}");
-                if !is_removed(&id) {
-                    out.max_bytes = Some(bytes);
-                    out.chips.push(Chip {
-                        id,
-                        kind: "size",
-                        label: format!("< {rest}"),
-                        raw: raw.into(),
-                        span: [tok.start, tok.end],
-                    });
-                }
-                i += 1;
-                continue;
+            && let Some(bytes) = parse_size_bytes(rest)
+        {
+            let id = format!("size:max-{bytes}");
+            if !is_removed(&id) {
+                out.max_bytes = Some(bytes);
+                out.chips.push(Chip {
+                    id,
+                    kind: "size",
+                    label: format!("< {rest}"),
+                    raw: raw.into(),
+                    span: [tok.start, tok.end],
+                });
             }
+            i += 1;
+            continue;
+        }
 
         if low == "big" || low == "large" || low == "huge" {
-            let threshold = if low == "huge" { 100 * 1024 * 1024 } else { 10 * 1024 * 1024 };
+            let threshold = if low == "huge" {
+                100 * 1024 * 1024
+            } else {
+                10 * 1024 * 1024
+            };
             let id = format!("size:min-{threshold}");
             if !is_removed(&id) {
                 out.min_bytes = Some(threshold);
                 out.chips.push(Chip {
                     id,
                     kind: "size",
-                    label: if low == "huge" { "> 100 MB".into() } else { "> 10 MB".into() },
+                    label: if low == "huge" {
+                        "> 100 MB".into()
+                    } else {
+                        "> 10 MB".into()
+                    },
                     raw: raw.into(),
                     span: [tok.start, tok.end],
                 });

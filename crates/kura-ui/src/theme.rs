@@ -3,7 +3,11 @@ use std::path::Path;
 pub const FALLBACK_ACCENT: u32 = 0xef7d4a;
 
 pub fn parse_hex(s: &str) -> Option<u32> {
-    let h = s.trim().trim_matches('"').trim_matches('\'').strip_prefix('#')?;
+    let h = s
+        .trim()
+        .trim_matches('"')
+        .trim_matches('\'')
+        .strip_prefix('#')?;
     let full = match h.len() {
         6 => h.to_string(),
         8 => h[..6].to_string(),
@@ -40,8 +44,14 @@ pub fn usable(rgb: u32) -> bool {
     (60..=235).contains(&luma) || spread > 60
 }
 
-pub fn resolve_accent(home: Option<&Path>, state_home: Option<&Path>, read: impl Fn(&Path) -> Option<String>) -> u32 {
-    let state = state_home.map(Path::to_path_buf).or_else(|| home.map(|h| h.join(".local/state")));
+pub fn resolve_accent(
+    home: Option<&Path>,
+    state_home: Option<&Path>,
+    read: impl Fn(&Path) -> Option<String>,
+) -> u32 {
+    let state = state_home
+        .map(Path::to_path_buf)
+        .or_else(|| home.map(|h| h.join(".local/state")));
     let kuwai = state
         .map(|s| s.join("kuwai/look/current/palette.json"))
         .and_then(|p| read(&p))
@@ -51,7 +61,10 @@ pub fn resolve_accent(home: Option<&Path>, state_home: Option<&Path>, read: impl
             .and_then(|p| read(&p))
             .and_then(|t| accent_from_colors_toml(&t))
     };
-    kuwai.or_else(omarchy).filter(|c| usable(*c)).unwrap_or(FALLBACK_ACCENT)
+    kuwai
+        .or_else(omarchy)
+        .filter(|c| usable(*c))
+        .unwrap_or(FALLBACK_ACCENT)
 }
 
 #[cfg(test)]
@@ -90,7 +103,10 @@ mod tests {
             }
         };
         assert_eq!(resolve_accent(Some(&home), None, both), 0xd46a5e);
-        let omarchy_only = |p: &Path| p.ends_with("colors.toml").then(|| "accent = \"#89b4fa\"".to_string());
+        let omarchy_only = |p: &Path| {
+            p.ends_with("colors.toml")
+                .then(|| "accent = \"#89b4fa\"".to_string())
+        };
         assert_eq!(resolve_accent(Some(&home), None, omarchy_only), 0x89b4fa);
         assert_eq!(resolve_accent(Some(&home), None, |_| None), FALLBACK_ACCENT);
         let black = |_: &Path| Some("accent = \"#050505\"".to_string());
@@ -100,6 +116,9 @@ mod tests {
             seen.borrow_mut().push(p.to_path_buf());
             None
         });
-        assert_eq!(seen.borrow()[0], PathBuf::from("/s/kuwai/look/current/palette.json"));
+        assert_eq!(
+            seen.borrow()[0],
+            PathBuf::from("/s/kuwai/look/current/palette.json")
+        );
     }
 }

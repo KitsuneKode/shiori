@@ -59,7 +59,9 @@ pub fn parent_dir(path: &str) -> String {
 }
 
 pub fn clean_line(s: &str) -> String {
-    s.chars().map(|c| if c.is_control() { ' ' } else { c }).collect()
+    s.chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect()
 }
 
 pub fn highlight_ranges(text: &str, ranges: &[[usize; 2]]) -> Vec<std::ops::Range<usize>> {
@@ -157,7 +159,10 @@ mod tests {
 
     #[test]
     fn paths_fold_home() {
-        assert_eq!(tilde("/home/k/Downloads/a.pdf", "/home/k"), "~/Downloads/a.pdf");
+        assert_eq!(
+            tilde("/home/k/Downloads/a.pdf", "/home/k"),
+            "~/Downloads/a.pdf"
+        );
         assert_eq!(tilde("/home/k", "/home/k/"), "~");
         assert_eq!(tilde("/home/kx/a", "/home/k"), "/home/kx/a");
         assert_eq!(tilde("/etc/a", ""), "/etc/a");
@@ -169,8 +174,14 @@ mod tests {
     #[test]
     fn highlights_merge_and_skip_bad_ranges() {
         let text = "<b>invoice & receipt";
-        assert_eq!(highlight_ranges(text, &[[3, 10], [4, 6], [50, 60]]), vec![3..10]);
-        assert_eq!(highlight_ranges(text, &[[12, 14], [0, 2], [2, 3]]), vec![0..3, 12..14]);
+        assert_eq!(
+            highlight_ranges(text, &[[3, 10], [4, 6], [50, 60]]),
+            vec![3..10]
+        );
+        assert_eq!(
+            highlight_ranges(text, &[[12, 14], [0, 2], [2, 3]]),
+            vec![0..3, 12..14]
+        );
         let uni = "naïve café";
         assert_eq!(highlight_ranges(uni, &[[2, 3], [7, 12]]), vec![7..12]);
         assert_eq!(clean_line("a\u{1}b\nc"), "a b c");
@@ -180,7 +191,10 @@ mod tests {
 
     #[test]
     fn only_http_urls_are_openable() {
-        assert_eq!(safe_web_url("https://mail.google.com/x"), Some("https://mail.google.com/x"));
+        assert_eq!(
+            safe_web_url("https://mail.google.com/x"),
+            Some("https://mail.google.com/x")
+        );
         assert_eq!(safe_web_url("HTTP://a.b"), Some("HTTP://a.b"));
         assert_eq!(safe_web_url("file:///etc/passwd"), None);
         assert_eq!(safe_web_url("javascript:alert(1)"), None);
@@ -193,7 +207,10 @@ mod tests {
 
     #[test]
     fn uris_percent_encode() {
-        assert_eq!(file_uri("/home/k/My File#1.pdf"), "file:///home/k/My%20File%231.pdf");
+        assert_eq!(
+            file_uri("/home/k/My File#1.pdf"),
+            "file:///home/k/My%20File%231.pdf"
+        );
         assert_eq!(file_uri("/a/é"), "file:///a/%C3%A9");
     }
 }

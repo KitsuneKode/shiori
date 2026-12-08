@@ -121,15 +121,19 @@ pub fn map_key(key: Key, mods: Mods, ctx: KeyCtx) -> Option<Action> {
         Key::PageDown => Some(Action::Page(1)),
         Key::Tab if !mods.ctrl && !mods.alt => Some(Action::ToggleView),
         Key::Space if !mods.ctrl && !mods.alt && browsing => Some(Action::QuickLook),
-        Key::Backspace if mods.ctrl && ctx.navigating && !ctx.entry_has_selection => Some(Action::Trash),
+        Key::Backspace if mods.ctrl && ctx.navigating && !ctx.entry_has_selection => {
+            Some(Action::Trash)
+        }
         Key::Backspace
             if !mods.ctrl && ctx.cursor_at_start && ctx.has_folded && !ctx.entry_has_selection =>
         {
             Some(Action::Unfold)
         }
-        Key::Char('c') if mods.ctrl && !ctx.entry_has_selection => {
-            Some(if mods.shift { Action::CopyPath } else { Action::CopyUri })
-        }
+        Key::Char('c') if mods.ctrl && !ctx.entry_has_selection => Some(if mods.shift {
+            Action::CopyPath
+        } else {
+            Action::CopyUri
+        }),
         Key::Char('d') if mods.ctrl && !mods.shift => Some(Action::Dups),
         _ => None,
     }
@@ -139,10 +143,26 @@ pub fn map_key(key: Key, mods: Mods, ctx: KeyCtx) -> Option<Action> {
 mod tests {
     use super::*;
 
-    const CTRL: Mods = Mods { ctrl: true, shift: false, alt: false };
-    const SHIFT: Mods = Mods { ctrl: false, shift: true, alt: false };
-    const CTRL_SHIFT: Mods = Mods { ctrl: true, shift: true, alt: false };
-    const NONE: Mods = Mods { ctrl: false, shift: false, alt: false };
+    const CTRL: Mods = Mods {
+        ctrl: true,
+        shift: false,
+        alt: false,
+    };
+    const SHIFT: Mods = Mods {
+        ctrl: false,
+        shift: true,
+        alt: false,
+    };
+    const CTRL_SHIFT: Mods = Mods {
+        ctrl: true,
+        shift: true,
+        alt: false,
+    };
+    const NONE: Mods = Mods {
+        ctrl: false,
+        shift: false,
+        alt: false,
+    };
 
     fn ctx() -> KeyCtx {
         KeyCtx {
@@ -170,21 +190,57 @@ mod tests {
 
     #[test]
     fn escape_peels_quicklook_then_search_then_window() {
-        let ql = KeyCtx { quicklook: true, ..ctx() };
+        let ql = KeyCtx {
+            quicklook: true,
+            ..ctx()
+        };
         assert_eq!(map_key(Key::Escape, NONE, ql), Some(Action::CloseQuickLook));
         assert_eq!(map_key(Key::Escape, NONE, ctx()), Some(Action::ClearSearch));
-        let chips_only = KeyCtx { entry_empty: true, has_folded: true, ..ctx() };
-        assert_eq!(map_key(Key::Escape, NONE, chips_only), Some(Action::ClearSearch));
-        let empty = KeyCtx { entry_empty: true, ..ctx() };
+        let chips_only = KeyCtx {
+            entry_empty: true,
+            has_folded: true,
+            ..ctx()
+        };
+        assert_eq!(
+            map_key(Key::Escape, NONE, chips_only),
+            Some(Action::ClearSearch)
+        );
+        let empty = KeyCtx {
+            entry_empty: true,
+            ..ctx()
+        };
         assert_eq!(map_key(Key::Escape, NONE, empty), Some(Action::Close));
     }
 
     #[test]
     fn space_types_while_typing_and_previews_while_browsing() {
         assert_eq!(map_key(Key::Space, NONE, ctx()), None);
-        assert_eq!(map_key(Key::Space, NONE, KeyCtx { entry_empty: true, ..ctx() }), Some(Action::QuickLook));
-        assert_eq!(map_key(Key::Space, NONE, KeyCtx { navigating: true, ..ctx() }), Some(Action::QuickLook));
-        let ql = KeyCtx { quicklook: true, ..ctx() };
+        assert_eq!(
+            map_key(
+                Key::Space,
+                NONE,
+                KeyCtx {
+                    entry_empty: true,
+                    ..ctx()
+                }
+            ),
+            Some(Action::QuickLook)
+        );
+        assert_eq!(
+            map_key(
+                Key::Space,
+                NONE,
+                KeyCtx {
+                    navigating: true,
+                    ..ctx()
+                }
+            ),
+            Some(Action::QuickLook)
+        );
+        let ql = KeyCtx {
+            quicklook: true,
+            ..ctx()
+        };
         assert_eq!(map_key(Key::Space, NONE, ql), Some(Action::CloseQuickLook));
     }
 
@@ -192,7 +248,10 @@ mod tests {
     fn arrows_follow_the_view() {
         assert_eq!(map_key(Key::Down, NONE, ctx()), Some(Action::Move(1)));
         assert_eq!(map_key(Key::Left, NONE, ctx()), None);
-        let grid = KeyCtx { view: View::Grid, ..ctx() };
+        let grid = KeyCtx {
+            view: View::Grid,
+            ..ctx()
+        };
         assert_eq!(map_key(Key::Down, NONE, grid), Some(Action::Move(4)));
         assert_eq!(map_key(Key::Up, NONE, grid), Some(Action::Move(-4)));
         assert_eq!(map_key(Key::Right, NONE, grid), Some(Action::Move(1)));
@@ -210,27 +269,101 @@ mod tests {
 
     #[test]
     fn backspace_unfolds_only_at_start_with_chips() {
-        let at_start = KeyCtx { cursor_at_start: true, has_folded: true, ..ctx() };
-        assert_eq!(map_key(Key::Backspace, NONE, at_start), Some(Action::Unfold));
-        assert_eq!(map_key(Key::Backspace, NONE, KeyCtx { has_folded: false, ..at_start }), None);
-        assert_eq!(map_key(Key::Backspace, NONE, KeyCtx { cursor_at_start: false, ..at_start }), None);
-        assert_eq!(map_key(Key::Backspace, NONE, KeyCtx { entry_has_selection: true, ..at_start }), None);
+        let at_start = KeyCtx {
+            cursor_at_start: true,
+            has_folded: true,
+            ..ctx()
+        };
+        assert_eq!(
+            map_key(Key::Backspace, NONE, at_start),
+            Some(Action::Unfold)
+        );
+        assert_eq!(
+            map_key(
+                Key::Backspace,
+                NONE,
+                KeyCtx {
+                    has_folded: false,
+                    ..at_start
+                }
+            ),
+            None
+        );
+        assert_eq!(
+            map_key(
+                Key::Backspace,
+                NONE,
+                KeyCtx {
+                    cursor_at_start: false,
+                    ..at_start
+                }
+            ),
+            None
+        );
+        assert_eq!(
+            map_key(
+                Key::Backspace,
+                NONE,
+                KeyCtx {
+                    entry_has_selection: true,
+                    ..at_start
+                }
+            ),
+            None
+        );
     }
 
     #[test]
     fn ctrl_backspace_trashes_only_after_an_explicit_selection() {
         assert_eq!(map_key(Key::Backspace, CTRL, ctx()), None);
-        assert_eq!(map_key(Key::Backspace, CTRL, KeyCtx { entry_empty: true, ..ctx() }), None);
-        assert_eq!(map_key(Key::Backspace, CTRL, KeyCtx { navigating: true, ..ctx() }), Some(Action::Trash));
-        let selecting = KeyCtx { navigating: true, entry_has_selection: true, ..ctx() };
+        assert_eq!(
+            map_key(
+                Key::Backspace,
+                CTRL,
+                KeyCtx {
+                    entry_empty: true,
+                    ..ctx()
+                }
+            ),
+            None
+        );
+        assert_eq!(
+            map_key(
+                Key::Backspace,
+                CTRL,
+                KeyCtx {
+                    navigating: true,
+                    ..ctx()
+                }
+            ),
+            Some(Action::Trash)
+        );
+        let selecting = KeyCtx {
+            navigating: true,
+            entry_has_selection: true,
+            ..ctx()
+        };
         assert_eq!(map_key(Key::Backspace, CTRL, selecting), None);
     }
 
     #[test]
     fn copy_defers_to_text_selection() {
         assert_eq!(map_key(Key::Char('c'), CTRL, ctx()), Some(Action::CopyUri));
-        assert_eq!(map_key(Key::Char('c'), CTRL_SHIFT, ctx()), Some(Action::CopyPath));
-        assert_eq!(map_key(Key::Char('c'), CTRL, KeyCtx { entry_has_selection: true, ..ctx() }), None);
+        assert_eq!(
+            map_key(Key::Char('c'), CTRL_SHIFT, ctx()),
+            Some(Action::CopyPath)
+        );
+        assert_eq!(
+            map_key(
+                Key::Char('c'),
+                CTRL,
+                KeyCtx {
+                    entry_has_selection: true,
+                    ..ctx()
+                }
+            ),
+            None
+        );
         assert_eq!(map_key(Key::Char('c'), NONE, ctx()), None);
         assert_eq!(map_key(Key::Char('d'), CTRL, ctx()), Some(Action::Dups));
         assert_eq!(map_key(Key::Char('x'), NONE, ctx()), None);

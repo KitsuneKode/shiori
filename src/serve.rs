@@ -5,7 +5,7 @@ use serde::Deserialize;
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 
 #[derive(Deserialize)]
@@ -105,7 +105,12 @@ pub fn run_stdio(db_path: &Path) -> io::Result<()> {
             }
         };
         match req {
-            Request::Query { id, text, removed, limit } => {
+            Request::Query {
+                id,
+                text,
+                removed,
+                limit,
+            } => {
                 latest_query.store(id, Ordering::Release);
                 let parsed = parse_query_filtered(&text, &removed);
                 let hits = search(&conn, &parsed, limit.clamp(1, 200)).unwrap_or_default();
@@ -127,15 +132,22 @@ pub fn run_stdio(db_path: &Path) -> io::Result<()> {
                 );
 
                 if !pending_thumbs.is_empty() {
-                    let _ = tx.send(ThumbJob { query_id: id, items: pending_thumbs });
+                    let _ = tx.send(ThumbJob {
+                        query_id: id,
+                        items: pending_thumbs,
+                    });
                 }
             }
             Request::Opened { path } => {
                 let _ = record_open(&conn, &path);
             }
             Request::Trash { path } => {
-                let removed = !Path::new(&path).exists() && remove_path(&conn, &path).unwrap_or(false);
-                write_line(&stdout, &serde_json::json!({ "op": "trashed", "path": path, "removed": removed }));
+                let removed =
+                    !Path::new(&path).exists() && remove_path(&conn, &path).unwrap_or(false);
+                write_line(
+                    &stdout,
+                    &serde_json::json!({ "op": "trashed", "path": path, "removed": removed }),
+                );
             }
             Request::Dups { id, path } => {
                 let paths = find_duplicates_for(&conn, &path).unwrap_or_default();

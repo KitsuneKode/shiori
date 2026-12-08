@@ -17,7 +17,11 @@ impl Backend {
         let exe = std::env::current_exe().ok();
         let home = std::env::var_os("HOME").map(PathBuf::from);
         let kura = resolve_kura(exe.as_deref(), home.as_deref(), Path::is_file);
-        let setpriv = find_on_path("setpriv", std::env::var_os("PATH").as_deref(), Path::is_file);
+        let setpriv = find_on_path(
+            "setpriv",
+            std::env::var_os("PATH").as_deref(),
+            Path::is_file,
+        );
         let argv = serve_argv(&kura, setpriv.as_deref());
         let mut child = Command::new(&argv[0])
             .args(&argv[1..])
@@ -26,17 +30,23 @@ impl Backend {
             .stderr(Stdio::null())
             .spawn()?;
         let stdin = child.stdin.take();
-        let stdout = child.stdout.take().ok_or_else(|| std::io::Error::other("no stdout"))?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| std::io::Error::other("no stdout"))?;
         let (tx, rx) = unbounded();
-        std::thread::Builder::new().name("kura-serve".into()).spawn(move || pump(stdout, tx))?;
+        std::thread::Builder::new()
+            .name("kura-serve".into())
+            .spawn(move || pump(stdout, tx))?;
         Ok((Backend { child, stdin }, rx))
     }
 
     pub fn send(&mut self, line: &str) {
-        let failed = self
-            .stdin
-            .as_mut()
-            .is_some_and(|s| s.write_all(line.as_bytes()).and_then(|()| s.flush()).is_err());
+        let failed = self.stdin.as_mut().is_some_and(|s| {
+            s.write_all(line.as_bytes())
+                .and_then(|()| s.flush())
+                .is_err()
+        });
         if failed {
             self.stdin = None;
         }

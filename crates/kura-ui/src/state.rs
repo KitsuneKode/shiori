@@ -45,7 +45,12 @@ pub struct QueryState {
 
 impl QueryState {
     pub fn prefix(&self) -> String {
-        let mut p = self.folded.iter().map(|c| c.raw.as_str()).collect::<Vec<_>>().join(" ");
+        let mut p = self
+            .folded
+            .iter()
+            .map(|c| c.raw.as_str())
+            .collect::<Vec<_>>()
+            .join(" ");
         if !p.is_empty() {
             p.push(' ');
         }
@@ -65,7 +70,11 @@ impl QueryState {
     pub fn begin_query(&mut self) -> (u64, String) {
         self.next_id += 1;
         let prefix = self.prefix();
-        self.last_sent = Some(Sent { id: self.next_id, prefix_len: prefix.len(), entry: self.entry.clone() });
+        self.last_sent = Some(Sent {
+            id: self.next_id,
+            prefix_len: prefix.len(),
+            entry: self.entry.clone(),
+        });
         (self.next_id, prefix + &self.entry)
     }
 
@@ -94,7 +103,11 @@ impl QueryState {
         let chip = self.folded.pop()?;
         let cursor = chip.raw.len();
         let rest = self.entry.trim_start();
-        self.entry = if rest.is_empty() { chip.raw } else { format!("{} {rest}", chip.raw) };
+        self.entry = if rest.is_empty() {
+            chip.raw
+        } else {
+            format!("{} {rest}", chip.raw)
+        };
         self.live.clear();
         Some(cursor)
     }
@@ -111,7 +124,11 @@ impl QueryState {
         self.removed.retain(|r| r != id);
         self.folded.retain(|c| c.id != id);
         let base = self.entry.trim_end();
-        self.entry = if base.is_empty() { format!("{raw} ") } else { format!("{base} {raw} ") };
+        self.entry = if base.is_empty() {
+            format!("{raw} ")
+        } else {
+            format!("{base} {raw} ")
+        };
         self.entry.len()
     }
 
@@ -164,7 +181,11 @@ pub fn fold_chips(entry: &str, cursor: usize, prefix_len: usize, chips: &[Chip])
         }
     }
     folded.reverse();
-    Some(Fold { entry: out, cursor: cur, folded })
+    Some(Fold {
+        entry: out,
+        cursor: cur,
+        folded,
+    })
 }
 
 pub fn auto_view<'a>(chips: impl Iterator<Item = &'a Chip>) -> View {
@@ -261,7 +282,13 @@ mod tests {
     use super::*;
 
     fn chip(id: &str, kind: &str, span: [usize; 2]) -> Chip {
-        Chip { id: id.into(), kind: kind.into(), label: id.into(), raw: String::new(), span }
+        Chip {
+            id: id.into(),
+            kind: kind.into(),
+            label: id.into(),
+            raw: String::new(),
+            span,
+        }
     }
 
     fn hit(id: i64, path: &str) -> Hit {
@@ -271,11 +298,17 @@ mod tests {
     #[test]
     fn folds_chips_the_cursor_has_passed() {
         let entry = "pdfs from whatsapp invoice";
-        let chips = [chip("kind:pdf", "kind", [0, 4]), chip("origin:whatsapp", "origin", [5, 18])];
+        let chips = [
+            chip("kind:pdf", "kind", [0, 4]),
+            chip("origin:whatsapp", "origin", [5, 18]),
+        ];
         let f = fold_chips(entry, entry.len(), 0, &chips).unwrap();
         assert_eq!(f.entry, "invoice");
         assert_eq!(f.cursor, 7);
-        assert_eq!(f.folded.iter().map(|c| c.raw.as_str()).collect::<Vec<_>>(), ["pdfs", "from whatsapp"]);
+        assert_eq!(
+            f.folded.iter().map(|c| c.raw.as_str()).collect::<Vec<_>>(),
+            ["pdfs", "from whatsapp"]
+        );
     }
 
     #[test]
@@ -291,11 +324,17 @@ mod tests {
     #[test]
     fn folding_respects_the_folded_prefix() {
         let mut q = QueryState::default();
-        q.folded.push(Chip { raw: "pdf".into(), ..chip("kind:pdf", "kind", [0, 3]) });
+        q.folded.push(Chip {
+            raw: "pdf".into(),
+            ..chip("kind:pdf", "kind", [0, 3])
+        });
         q.entry = "last week ".into();
         let (id, text) = q.begin_query();
         assert_eq!(text, "pdf last week ");
-        let chips = [chip("kind:pdf", "kind", [0, 3]), chip("date:last-week", "date", [4, 13])];
+        let chips = [
+            chip("kind:pdf", "kind", [0, 3]),
+            chip("date:last-week", "date", [4, 13]),
+        ];
         let fold = q.accept_chips(id, &chips, q.entry.len()).unwrap();
         assert_eq!(fold.entry, "");
         assert_eq!(q.folded.len(), 2);
@@ -306,7 +345,10 @@ mod tests {
 
     #[test]
     fn stale_or_edited_results_never_fold() {
-        let mut q = QueryState { entry: "pdf ".into(), ..Default::default() };
+        let mut q = QueryState {
+            entry: "pdf ".into(),
+            ..Default::default()
+        };
         let (id, _) = q.begin_query();
         let chips = [chip("kind:pdf", "kind", [0, 3])];
         assert_eq!(q.accept_chips(id + 1, &chips, 4), None);
@@ -319,13 +361,22 @@ mod tests {
     #[test]
     fn backspace_unfolds_last_chip_into_text() {
         let mut q = QueryState::default();
-        q.folded.push(Chip { raw: "pdfs".into(), ..chip("kind:pdf", "kind", [0, 4]) });
-        q.folded.push(Chip { raw: "from gmail".into(), ..chip("origin:gmail", "origin", [5, 15]) });
+        q.folded.push(Chip {
+            raw: "pdfs".into(),
+            ..chip("kind:pdf", "kind", [0, 4])
+        });
+        q.folded.push(Chip {
+            raw: "from gmail".into(),
+            ..chip("origin:gmail", "origin", [5, 15])
+        });
         q.entry = "invoice".into();
         assert_eq!(q.unfold_last(), Some(10));
         assert_eq!(q.entry, "from gmail invoice");
         assert_eq!(q.folded.len(), 1);
-        assert_eq!(fold_chips(&q.entry, 10, 5, &[chip("origin:gmail", "origin", [5, 15])]), None);
+        assert_eq!(
+            fold_chips(&q.entry, 10, 5, &[chip("origin:gmail", "origin", [5, 15])]),
+            None
+        );
         q.entry.clear();
         assert_eq!(q.unfold_last(), Some(4));
         assert_eq!(q.entry, "pdfs");
@@ -335,7 +386,10 @@ mod tests {
     #[test]
     fn removing_chips_tracks_ids_once_and_clear_resets() {
         let mut q = QueryState::default();
-        q.folded.push(Chip { raw: "pdf".into(), ..chip("kind:pdf", "kind", [0, 3]) });
+        q.folded.push(Chip {
+            raw: "pdf".into(),
+            ..chip("kind:pdf", "kind", [0, 3])
+        });
         q.live.push(chip("origin:gmail", "origin", [4, 14]));
         q.remove_chip("kind:pdf");
         q.remove_chip("kind:pdf");
@@ -356,13 +410,28 @@ mod tests {
     #[test]
     fn grid_switches_on_for_visual_kinds_only() {
         assert_eq!(auto_view([].iter()), View::List);
-        assert_eq!(auto_view([chip("kind:image", "kind", [0, 1])].iter()), View::Grid);
         assert_eq!(
-            auto_view([chip("kind:screenshot", "kind", [0, 1]), chip("origin:x", "origin", [2, 3])].iter()),
+            auto_view([chip("kind:image", "kind", [0, 1])].iter()),
             View::Grid
         );
         assert_eq!(
-            auto_view([chip("kind:image", "kind", [0, 1]), chip("kind:pdf", "kind", [2, 3])].iter()),
+            auto_view(
+                [
+                    chip("kind:screenshot", "kind", [0, 1]),
+                    chip("origin:x", "origin", [2, 3])
+                ]
+                .iter()
+            ),
+            View::Grid
+        );
+        assert_eq!(
+            auto_view(
+                [
+                    chip("kind:image", "kind", [0, 1]),
+                    chip("kind:pdf", "kind", [2, 3])
+                ]
+                .iter()
+            ),
             View::List
         );
     }

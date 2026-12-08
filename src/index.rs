@@ -1,7 +1,7 @@
 use crate::origin::{load_browser_origins, origin_from_path_hint, origin_from_xattr};
 use crate::query::ParsedQuery;
 use crate::thumb::cached_thumb;
-use rusqlite::{params, Connection, Result};
+use rusqlite::{Connection, Result, params};
 use serde::Serialize;
 use std::collections::HashMap;
 use std::fs::{self, File};
@@ -127,7 +127,8 @@ pub fn classify_kind(path: &Path, ext: &str) -> &'static str {
         "mp3" | "flac" | "ogg" | "wav" | "m4a" | "opus" => "audio",
         "doc" | "docx" | "odt" | "rtf" | "md" | "txt" | "pptx" | "xlsx" | "csv" => "document",
         "zip" | "tar" | "gz" | "xz" | "zst" | "7z" | "rar" => "archive",
-        "rs" | "ts" | "tsx" | "js" | "mjs" | "py" | "lua" | "qml" | "sh" | "toml" | "json" | "yaml" | "yml" => "code",
+        "rs" | "ts" | "tsx" | "js" | "mjs" | "py" | "lua" | "qml" | "sh" | "toml" | "json"
+        | "yaml" | "yml" => "code",
         _ => "file",
     }
 }
@@ -149,36 +150,47 @@ fn extract_text(path: &Path, kind: &str, allow_ocr: bool) -> (String, bool) {
             .arg(path)
             .arg("-")
             .output()
-            && out.status.success() {
-                let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
-                if !text.is_empty() {
-                    return (text.chars().take(16_000).collect(), true);
-                }
+            && out.status.success()
+        {
+            let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if !text.is_empty() {
+                return (text.chars().take(16_000).collect(), true);
             }
+        }
         return (String::new(), false);
     }
-    if allow_ocr && (kind == "screenshot" || kind == "image") && on_ac_power()
+    if allow_ocr
+        && (kind == "screenshot" || kind == "image")
+        && on_ac_power()
         && let Ok(out) = Command::new("nice")
             .args(["-n", "19", "tesseract"])
             .arg(path)
             .args(["stdout", "--psm", "3", "-l", "eng"])
             .output()
-            && out.status.success() {
-                let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
-                return (text.chars().take(8_000).collect(), true);
-            }
+        && out.status.success()
+    {
+        let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        return (text.chars().take(8_000).collect(), true);
+    }
     (String::new(), false)
 }
 
 fn path_tokens(path: &Path) -> String {
-    path.to_string_lossy()
-        .replace(['/', '_', '-', '.'], " ")
+    path.to_string_lossy().replace(['/', '_', '-', '.'], " ")
 }
 
 fn skip_dir(name: &str, include_hidden: bool) -> bool {
     if matches!(
         name,
-        "node_modules" | "target" | ".git" | ".cache" | "dist" | "__pycache__" | ".venv" | ".cargo" | ".rustup"
+        "node_modules"
+            | "target"
+            | ".git"
+            | ".cache"
+            | "dist"
+            | "__pycache__"
+            | ".venv"
+            | ".cargo"
+            | ".rustup"
     ) {
         return true;
     }
@@ -249,10 +261,13 @@ pub fn index_roots(
                 )
                 .ok();
             if let Some((_, old_m, old_s, old_ocr)) = existing
-                && old_m == mtime && old_s == size && (!with_ocr || old_ocr == 1) {
-                    skipped += 1;
-                    continue;
-                }
+                && old_m == mtime
+                && old_s == size
+                && (!with_ocr || old_ocr == 1)
+            {
+                skipped += 1;
+                continue;
+            }
 
             let ext = path
                 .extension()
@@ -289,7 +304,11 @@ pub fn index_roots(
                     i32::from(ocr_done)
                 ],
             )?;
-            let row_id: i64 = tx.query_row("SELECT id FROM files WHERE path = ?1", params![path_str], |r| r.get(0))?;
+            let row_id: i64 = tx.query_row(
+                "SELECT id FROM files WHERE path = ?1",
+                params![path_str],
+                |r| r.get(0),
+            )?;
             let ptoks = path_tokens(path);
             let _ = tx.execute("DELETE FROM files_fts WHERE rowid = ?1", params![row_id]);
             tx.execute(
@@ -368,14 +387,25 @@ fn build_origin(label: &str, url: &str) -> Option<OriginInfo> {
     }
     Some(OriginInfo {
         kind: origin_kind_for(label, url),
-        label: if label.is_empty() { url.to_string() } else { label.to_string() },
-        url: if url.is_empty() { None } else { Some(url.to_string()) },
+        label: if label.is_empty() {
+            url.to_string()
+        } else {
+            label.to_string()
+        },
+        url: if url.is_empty() {
+            None
+        } else {
+            Some(url.to_string())
+        },
     })
 }
 
 fn find_match_info(name: &str, snippet: &str, terms: &[String]) -> MatchInfo {
     if terms.is_empty() {
-        return MatchInfo { field: "name", ranges: Vec::new() };
+        return MatchInfo {
+            field: "name",
+            ranges: Vec::new(),
+        };
     }
     let name_low = name.to_ascii_lowercase();
     let mut ranges = Vec::new();
@@ -390,7 +420,10 @@ fn find_match_info(name: &str, snippet: &str, terms: &[String]) -> MatchInfo {
     }
     if !ranges.is_empty() {
         ranges.sort_by_key(|r| r[0]);
-        return MatchInfo { field: "name", ranges };
+        return MatchInfo {
+            field: "name",
+            ranges,
+        };
     }
     let snip_low = snippet.to_ascii_lowercase();
     for term in terms {
@@ -403,7 +436,10 @@ fn find_match_info(name: &str, snippet: &str, terms: &[String]) -> MatchInfo {
         }
     }
     ranges.sort_by_key(|r| r[0]);
-    MatchInfo { field: if ranges.is_empty() { "path" } else { "body" }, ranges }
+    MatchInfo {
+        field: if ranges.is_empty() { "path" } else { "body" },
+        ranges,
+    }
 }
 
 pub fn search(conn: &Connection, q: &ParsedQuery, limit: usize) -> Result<Vec<Hit>> {
@@ -427,7 +463,9 @@ pub fn search(conn: &Connection, q: &ParsedQuery, limit: usize) -> Result<Vec<Hi
     if let Some(ref origin) = q.origin {
         values.push(format!("%{}%", origin.to_ascii_lowercase()).into());
         let p = values.len();
-        clauses.push(format!("(lower(f.origin_label) LIKE ?{p} OR lower(f.origin_url) LIKE ?{p})"));
+        clauses.push(format!(
+            "(lower(f.origin_label) LIKE ?{p} OR lower(f.origin_url) LIKE ?{p})"
+        ));
     }
     if let Some(ref folder) = q.folder {
         values.push(format!("%/{}/%", folder.to_ascii_lowercase()).into());
@@ -609,14 +647,19 @@ pub fn search(conn: &Connection, q: &ParsedQuery, limit: usize) -> Result<Vec<Hi
                     snippet,
                     score: 1.0,
                 })
-            }) {
-                for row in rows2.flatten() {
-                    hits.push(row);
-                }
+            })
+        {
+            for row in rows2.flatten() {
+                hits.push(row);
             }
+        }
     }
 
-    hits.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
+    hits.sort_by(|a, b| {
+        b.score
+            .partial_cmp(&a.score)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
     Ok(hits)
 }
 
@@ -719,12 +762,19 @@ pub fn find_duplicates(conn: &Connection, min_bytes: u64) -> Result<Vec<DupGroup
             let mut by_full: HashMap<String, Vec<String>> = HashMap::new();
             for p in candidates {
                 if let Some(h) = full_hash(&p) {
-                    by_full.entry(h).or_default().push(p.to_string_lossy().to_string());
+                    by_full
+                        .entry(h)
+                        .or_default()
+                        .push(p.to_string_lossy().to_string());
                 }
             }
             for (hash, group) in by_full {
                 if group.len() > 1 {
-                    out.push(DupGroup { size, hash, paths: group });
+                    out.push(DupGroup {
+                        size,
+                        hash,
+                        paths: group,
+                    });
                 }
             }
         }
@@ -765,10 +815,19 @@ mod tests {
         let gone = f1.to_string_lossy().to_string();
         assert!(remove_path(&conn, &gone).unwrap());
         assert!(!remove_path(&conn, &gone).unwrap());
-        assert!(search(&conn, &parse_query("invoice"), 10).unwrap().iter().all(|h| h.path != gone));
+        assert!(
+            search(&conn, &parse_query("invoice"), 10)
+                .unwrap()
+                .iter()
+                .all(|h| h.path != gone)
+        );
         assert_eq!(search(&conn, &parse_query("invoice"), 10).unwrap().len(), 1);
         let fts_left: i64 = conn
-            .query_row("SELECT count(*) FROM files_fts WHERE files_fts MATCH 'whatsapp'", [], |r| r.get(0))
+            .query_row(
+                "SELECT count(*) FROM files_fts WHERE files_fts MATCH 'whatsapp'",
+                [],
+                |r| r.get(0),
+            )
             .unwrap();
         assert_eq!(fts_left, 0);
 
@@ -782,7 +841,10 @@ mod origin_kind_tests {
 
     #[test]
     fn screenshots_are_their_own_origin_kind() {
-        assert_eq!(origin_kind_for("Screenshot", "local://screenshot"), "screenshot");
+        assert_eq!(
+            origin_kind_for("Screenshot", "local://screenshot"),
+            "screenshot"
+        );
         assert_eq!(origin_kind_for("WhatsApp", "folder://whatsapp"), "whatsapp");
         assert_eq!(origin_kind_for("x.com", "https://x.com/a"), "web");
         assert_eq!(origin_kind_for("", ""), "folder");

@@ -4,7 +4,10 @@ mod query;
 mod serve;
 mod thumb;
 
-use index::{default_db_path, default_roots, find_duplicates, home_dir, index_roots, open_db, record_open, search};
+use index::{
+    default_db_path, default_roots, find_duplicates, home_dir, index_roots, open_db, record_open,
+    search,
+};
 use query::parse_query;
 use serde::Serialize;
 use std::path::PathBuf;
@@ -66,8 +69,13 @@ fn main() {
                 custom_roots
             };
             let mut conn = open_db(&db_path).expect("open kura db");
-            let (indexed, skipped) = index_roots(&mut conn, &roots, include_hidden, with_ocr, &home).expect("index failed");
-            println!("{}", serde_json::json!({ "indexed": indexed, "skipped": skipped, "db": db_path }));
+            let (indexed, skipped) =
+                index_roots(&mut conn, &roots, include_hidden, with_ocr, &home)
+                    .expect("index failed");
+            println!(
+                "{}",
+                serde_json::json!({ "indexed": indexed, "skipped": skipped, "db": db_path })
+            );
         }
         "search" | "kuwai" => {
             let qtext = args.iter().skip(1).cloned().collect::<Vec<_>>().join(" ");
@@ -86,9 +94,11 @@ fn main() {
                             parts.push(format!("from {}", h.origin_label));
                         }
                         if let Some(parent) = PathBuf::from(&h.path).parent() {
-                            let rel = parent
-                                .to_string_lossy()
-                                .replacen(&home.to_string_lossy().to_string(), "~", 1);
+                            let rel = parent.to_string_lossy().replacen(
+                                &home.to_string_lossy().to_string(),
+                                "~",
+                                1,
+                            );
                             parts.push(rel);
                         }
                         KuwaiItem {
@@ -101,7 +111,10 @@ fn main() {
                     .collect();
                 println!("{}", serde_json::to_string(&items).unwrap());
             } else {
-                println!("{}", serde_json::json!({ "chips": parsed.chips, "hits": hits }));
+                println!(
+                    "{}",
+                    serde_json::json!({ "chips": parsed.chips, "hits": hits })
+                );
             }
         }
         "open" => {

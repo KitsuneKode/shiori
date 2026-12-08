@@ -55,12 +55,32 @@ pub struct Hit {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Message {
-    Hello { version: u64, caps: Vec<String> },
-    Result { id: u64, chips: Vec<Chip>, hits: Vec<Hit> },
-    Thumb { id: u64, hit_id: i64, file: String },
-    Dups { id: u64, path: String, paths: Vec<String> },
-    Trashed { path: String, removed: bool },
-    Error { message: String },
+    Hello {
+        version: u64,
+        caps: Vec<String>,
+    },
+    Result {
+        id: u64,
+        chips: Vec<Chip>,
+        hits: Vec<Hit>,
+    },
+    Thumb {
+        id: u64,
+        hit_id: i64,
+        file: String,
+    },
+    Dups {
+        id: u64,
+        path: String,
+        paths: Vec<String>,
+    },
+    Trashed {
+        path: String,
+        removed: bool,
+    },
+    Error {
+        message: String,
+    },
 }
 
 #[derive(Deserialize)]
@@ -120,16 +140,31 @@ pub fn parse_line(line: &str) -> Option<Message> {
     }
     serde_json::from_str::<Hello>(line)
         .ok()
-        .map(|h| Message::Hello { version: h.kura, caps: h.caps })
+        .map(|h| Message::Hello {
+            version: h.kura,
+            caps: h.caps,
+        })
 }
 
 #[derive(Serialize)]
 #[serde(tag = "op", rename_all = "lowercase")]
 pub enum Request<'a> {
-    Query { id: u64, text: &'a str, removed: &'a [String], limit: usize },
-    Opened { path: &'a str },
-    Dups { id: u64, path: &'a str },
-    Trash { path: &'a str },
+    Query {
+        id: u64,
+        text: &'a str,
+        removed: &'a [String],
+        limit: usize,
+    },
+    Opened {
+        path: &'a str,
+    },
+    Dups {
+        id: u64,
+        path: &'a str,
+    },
+    Trash {
+        path: &'a str,
+    },
 }
 
 impl Request<'_> {
@@ -151,7 +186,13 @@ mod tests {
             m,
             Some(Message::Hello {
                 version: 1,
-                caps: vec!["query".into(), "chips".into(), "thumbs".into(), "opened".into(), "dups".into()],
+                caps: vec![
+                    "query".into(),
+                    "chips".into(),
+                    "thumbs".into(),
+                    "opened".into(),
+                    "dups".into()
+                ],
             })
         );
     }
@@ -166,7 +207,10 @@ mod tests {
         assert_eq!(chips[0].id, "kind:pdf");
         assert_eq!(chips[0].span, [0, 4]);
         assert_eq!(hits.len(), 2);
-        assert_eq!(hits[0].origin.as_ref().map(|o| o.kind.as_str()), Some("whatsapp"));
+        assert_eq!(
+            hits[0].origin.as_ref().map(|o| o.kind.as_str()),
+            Some("whatsapp")
+        );
         assert_eq!(hits[0].match_info.ranges, vec![[0, 1]]);
         assert!(hits[1].origin.is_none());
         assert_eq!(hits[1].thumb.as_deref(), Some("/t.png"));
@@ -176,15 +220,25 @@ mod tests {
     fn parses_thumb_dups_error_and_rejects_garbage() {
         assert_eq!(
             parse_line(r#"{"op":"thumb","id":2,"hitId":9,"file":"/x.png"}"#),
-            Some(Message::Thumb { id: 2, hit_id: 9, file: "/x.png".into() })
+            Some(Message::Thumb {
+                id: 2,
+                hit_id: 9,
+                file: "/x.png".into()
+            })
         );
         assert_eq!(
             parse_line(r#"{"op":"dups","id":3,"path":"/a","paths":["/a","/b"]}"#),
-            Some(Message::Dups { id: 3, path: "/a".into(), paths: vec!["/a".into(), "/b".into()] })
+            Some(Message::Dups {
+                id: 3,
+                path: "/a".into(),
+                paths: vec!["/a".into(), "/b".into()]
+            })
         );
         assert_eq!(
             parse_line(r#"{"op":"error","message":"bad"}"#),
-            Some(Message::Error { message: "bad".into() })
+            Some(Message::Error {
+                message: "bad".into()
+            })
         );
         assert_eq!(parse_line("not json"), None);
         assert_eq!(parse_line("   "), None);
@@ -194,18 +248,27 @@ mod tests {
     #[test]
     fn serializes_requests_as_single_lines() {
         let removed = vec!["origin:gmail".to_string()];
-        let q = Request::Query { id: 4, text: "pdf \"x\"\nnew", removed: &removed, limit: 40 }.to_line();
+        let q = Request::Query {
+            id: 4,
+            text: "pdf \"x\"\nnew",
+            removed: &removed,
+            limit: 40,
+        }
+        .to_line();
         assert!(q.ends_with('\n'));
         assert_eq!(q.matches('\n').count(), 1);
         let v: serde_json::Value = serde_json::from_str(q.trim()).unwrap();
         assert_eq!(v["op"], "query");
         assert_eq!(v["text"], "pdf \"x\"\nnew");
         assert_eq!(v["removed"][0], "origin:gmail");
-        let o: serde_json::Value = serde_json::from_str(Request::Opened { path: "/a b" }.to_line().trim()).unwrap();
+        let o: serde_json::Value =
+            serde_json::from_str(Request::Opened { path: "/a b" }.to_line().trim()).unwrap();
         assert_eq!(o, serde_json::json!({"op":"opened","path":"/a b"}));
-        let d: serde_json::Value = serde_json::from_str(Request::Dups { id: 1, path: "/a" }.to_line().trim()).unwrap();
+        let d: serde_json::Value =
+            serde_json::from_str(Request::Dups { id: 1, path: "/a" }.to_line().trim()).unwrap();
         assert_eq!(d, serde_json::json!({"op":"dups","id":1,"path":"/a"}));
-        let t: serde_json::Value = serde_json::from_str(Request::Trash { path: "/a" }.to_line().trim()).unwrap();
+        let t: serde_json::Value =
+            serde_json::from_str(Request::Trash { path: "/a" }.to_line().trim()).unwrap();
         assert_eq!(t, serde_json::json!({"op":"trash","path":"/a"}));
     }
 
@@ -213,7 +276,10 @@ mod tests {
     fn parses_trash_acknowledgement() {
         assert_eq!(
             parse_line(r#"{"op":"trashed","path":"/a","removed":true}"#),
-            Some(Message::Trashed { path: "/a".into(), removed: true })
+            Some(Message::Trashed {
+                path: "/a".into(),
+                removed: true
+            })
         );
     }
 }

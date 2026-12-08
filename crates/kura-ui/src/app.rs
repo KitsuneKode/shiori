@@ -3,11 +3,12 @@ use crate::input::{Field, SearchText};
 use futures::StreamExt;
 use futures::channel::mpsc::UnboundedReceiver;
 use gpui::{
-    AnyElement, App, Application, AssetSource, Bounds, ClickEvent, ClipboardItem, Context, CursorStyle, FocusHandle,
-    FontWeight, HighlightStyle, Hsla, KeyDownEvent, MouseButton, MouseDownEvent, ObjectFit, Pixels, Point,
-    ScrollStrategy, SharedString, StyledText, Subscription, TitlebarOptions, UniformListScrollHandle, Window,
-    WindowBackgroundAppearance, WindowBounds, WindowDecorations, WindowKind, WindowOptions, anchored, deferred, div,
-    img, point, prelude::*, px, relative, rgb, rgba, size, svg, uniform_list,
+    AnyElement, App, Application, AssetSource, Bounds, ClickEvent, ClipboardItem, Context,
+    CursorStyle, FocusHandle, FontWeight, HighlightStyle, Hsla, KeyDownEvent, MouseButton,
+    MouseDownEvent, ObjectFit, Pixels, Point, ScrollStrategy, SharedString, StyledText,
+    Subscription, TitlebarOptions, UniformListScrollHandle, Window, WindowBackgroundAppearance,
+    WindowBounds, WindowDecorations, WindowKind, WindowOptions, anchored, deferred, div, img,
+    point, prelude::*, px, relative, rgb, rgba, size, svg, uniform_list,
 };
 use kura_ui::fmt;
 use kura_ui::keys::{Action, Key, KeyCtx, Mods, map_key};
@@ -51,8 +52,12 @@ const TYPES: [(&str, &str); 6] = [
     ("Video", "video"),
     ("Archive", "archive"),
 ];
-const SOURCES: [(&str, &str); 4] =
-    [("WhatsApp", "whatsapp"), ("Gmail", "gmail"), ("GitHub", "github"), ("Telegram", "telegram")];
+const SOURCES: [(&str, &str); 4] = [
+    ("WhatsApp", "whatsapp"),
+    ("Gmail", "gmail"),
+    ("GitHub", "github"),
+    ("Telegram", "telegram"),
+];
 const WHEN: [(&str, &str, &str); 5] = [
     ("Today", "today", "date:today"),
     ("Yesterday", "yesterday", "date:yesterday"),
@@ -78,7 +83,11 @@ impl AssetSource for Icons {
     }
 
     fn list(&self, _: &str) -> gpui::Result<Vec<SharedString>> {
-        Ok(vec!["search.svg".into(), "close.svg".into(), "plus.svg".into()])
+        Ok(vec![
+            "search.svg".into(),
+            "close.svg".into(),
+            "plus.svg".into(),
+        ])
     }
 }
 
@@ -126,9 +135,18 @@ enum Menu {
 impl Menu {
     fn items(self) -> Vec<(&'static str, String, String)> {
         match self {
-            Menu::Type => TYPES.iter().map(|(l, k)| (*l, format!("type:{k}"), format!("kind:{k}"))).collect(),
-            Menu::Source => SOURCES.iter().map(|(l, k)| (*l, format!("from:{k}"), format!("origin:{k}"))).collect(),
-            Menu::When => WHEN.iter().map(|(l, r, id)| (*l, r.to_string(), id.to_string())).collect(),
+            Menu::Type => TYPES
+                .iter()
+                .map(|(l, k)| (*l, format!("type:{k}"), format!("kind:{k}")))
+                .collect(),
+            Menu::Source => SOURCES
+                .iter()
+                .map(|(l, k)| (*l, format!("from:{k}"), format!("origin:{k}")))
+                .collect(),
+            Menu::When => WHEN
+                .iter()
+                .map(|(l, r, id)| (*l, r.to_string(), id.to_string()))
+                .collect(),
         }
     }
 
@@ -174,8 +192,12 @@ fn now() -> i64 {
 
 fn accent() -> u32 {
     let home = std::env::var_os("HOME").map(PathBuf::from);
-    let state = std::env::var_os("XDG_STATE_HOME").map(PathBuf::from).filter(|p| p.is_absolute());
-    theme::resolve_accent(home.as_deref(), state.as_deref(), |p| std::fs::read_to_string(p).ok())
+    let state = std::env::var_os("XDG_STATE_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute());
+    theme::resolve_accent(home.as_deref(), state.as_deref(), |p| {
+        std::fs::read_to_string(p).ok()
+    })
 }
 
 impl Finder {
@@ -223,7 +245,10 @@ impl Finder {
                 self.backend = Some(backend);
                 cx.spawn(async move |this, cx| {
                     while let Some(msg) = rx.next().await {
-                        if this.update(cx, |this, cx| this.on_message(msg, cx)).is_err() {
+                        if this
+                            .update(cx, |this, cx| this.on_message(msg, cx))
+                            .is_err()
+                        {
                             return;
                         }
                     }
@@ -262,7 +287,12 @@ impl Finder {
         self.query.entry = self.field.text.clone();
         let (id, text) = self.query.begin_query();
         let removed = self.query.removed.clone();
-        self.send(&Request::Query { id, text: &text, removed: &removed, limit: LIMIT });
+        self.send(&Request::Query {
+            id,
+            text: &text,
+            removed: &removed,
+            limit: LIMIT,
+        });
     }
 
     fn load_entry(&mut self, cursor: usize) {
@@ -270,16 +300,25 @@ impl Finder {
     }
 
     fn current_view(&self) -> View {
-        self.view_choice.effective(auto_view(self.query.active_chips()))
+        self.view_choice
+            .effective(auto_view(self.query.active_chips()))
     }
 
     fn on_message(&mut self, msg: Message, cx: &mut Context<Self>) {
         match msg {
-            Message::Result { id, chips, mut hits } => {
+            Message::Result {
+                id,
+                chips,
+                mut hits,
+            } => {
                 if id != self.query.latest_id() {
                     return;
                 }
-                let cursor = if self.field.marked.is_some() { 0 } else { self.field.cursor() };
+                let cursor = if self.field.marked.is_some() {
+                    0
+                } else {
+                    self.field.cursor()
+                };
                 let fold = self.query.accept_chips(id, &chips, cursor);
                 hits.retain(|h| !self.trashed.contains(&h.path));
                 self.results.replace(id, hits);
@@ -351,7 +390,11 @@ impl Finder {
             cx.notify();
             return;
         }
-        let mods = Mods { ctrl: m.control, shift: m.shift, alt: m.alt };
+        let mods = Mods {
+            ctrl: m.control,
+            shift: m.shift,
+            alt: m.alt,
+        };
         let ctx = KeyCtx {
             entry_empty: self.field.text.is_empty(),
             cursor_at_start: self.field.cursor() == 0,
@@ -529,14 +572,18 @@ impl Finder {
     }
 
     fn open_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(hit) = self.selected_hit() else { return };
+        let Some(hit) = self.selected_hit() else {
+            return;
+        };
         self.send(&Request::Opened { path: &hit.path });
         spawn_detached(OsStr::new("xdg-open"), &[OsStr::new(&hit.path)]);
         self.close(window, cx);
     }
 
     fn reveal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(hit) = self.selected_hit() else { return };
+        let Some(hit) = self.selected_hit() else {
+            return;
+        };
         let uri = fmt::file_uri(&hit.path);
         let parent = fmt::parent_dir(&hit.path);
         const SCRIPT: &str = "dbus-send --session --print-reply --dest=org.freedesktop.FileManager1 \
@@ -544,14 +591,26 @@ impl Finder {
             >/dev/null 2>&1 || exec xdg-open \"$2\"";
         spawn_detached(
             OsStr::new("sh"),
-            &[OsStr::new("-c"), OsStr::new(SCRIPT), OsStr::new("sh"), OsStr::new(&uri), OsStr::new(&parent)],
+            &[
+                OsStr::new("-c"),
+                OsStr::new(SCRIPT),
+                OsStr::new("sh"),
+                OsStr::new(&uri),
+                OsStr::new(&parent),
+            ],
         );
         self.close(window, cx);
     }
 
     fn copy(&mut self, as_uri: bool, cx: &mut Context<Self>) {
-        let Some(hit) = self.selected_hit() else { return };
-        let payload = if as_uri { fmt::file_uri(&hit.path) } else { hit.path.clone() };
+        let Some(hit) = self.selected_hit() else {
+            return;
+        };
+        let payload = if as_uri {
+            fmt::file_uri(&hit.path)
+        } else {
+            hit.path.clone()
+        };
         let mut args: Vec<&OsStr> = Vec::with_capacity(4);
         if as_uri {
             args.extend([OsStr::new("--type"), OsStr::new("text/uri-list")]);
@@ -564,10 +623,15 @@ impl Finder {
     }
 
     fn trash(&mut self, cx: &mut Context<Self>) {
-        let Some(hit) = self.selected_hit() else { return };
+        let Some(hit) = self.selected_hit() else {
+            return;
+        };
         let path = hit.path.clone();
         let task = cx.background_executor().spawn(async move {
-            run_quiet("gio", &[OsStr::new("trash"), OsStr::new("--"), OsStr::new(&path)])
+            run_quiet(
+                "gio",
+                &[OsStr::new("trash"), OsStr::new("--"), OsStr::new(&path)],
+            )
         });
         cx.spawn(async move |this, cx| {
             let ok = task.await;
@@ -576,11 +640,20 @@ impl Finder {
                     this.trashed.insert(hit.path.clone());
                     this.send(&Request::Trash { path: &hit.path });
                     this.results.hits.retain(|h| h.path != hit.path);
-                    this.results.selected = this.results.selected.min(this.results.hits.len().saturating_sub(1));
-                    this.set_flash(&format!("Moved {} to Trash", fmt::clean_line(&hit.name)), cx);
+                    this.results.selected = this
+                        .results
+                        .selected
+                        .min(this.results.hits.len().saturating_sub(1));
+                    this.set_flash(
+                        &format!("Moved {} to Trash", fmt::clean_line(&hit.name)),
+                        cx,
+                    );
                     this.send_query();
                 } else {
-                    this.set_flash(&format!("Couldn't move {} to Trash", fmt::clean_line(&hit.name)), cx);
+                    this.set_flash(
+                        &format!("Couldn't move {} to Trash", fmt::clean_line(&hit.name)),
+                        cx,
+                    );
                 }
             });
         })
@@ -588,10 +661,15 @@ impl Finder {
     }
 
     fn request_dups(&mut self, cx: &mut Context<Self>) {
-        let Some(hit) = self.selected_hit() else { return };
+        let Some(hit) = self.selected_hit() else {
+            return;
+        };
         self.dup_req += 1;
         let id = self.dup_req;
-        self.send(&Request::Dups { id, path: &hit.path });
+        self.send(&Request::Dups {
+            id,
+            path: &hit.path,
+        });
         self.set_flash("Looking for copies…", cx);
     }
 
@@ -619,7 +697,9 @@ impl Finder {
         let backend = self.backend.take();
         cx.spawn(async move |_, cx| {
             if let Some(b) = backend {
-                cx.background_executor().spawn(async move { b.shutdown() }).await;
+                cx.background_executor()
+                    .spawn(async move { b.shutdown() })
+                    .await;
             }
             let _ = cx.update(|cx| cx.quit());
         })
@@ -638,7 +718,11 @@ impl Finder {
     }
 
     fn name_ranges(hit: &Hit) -> &[[usize; 2]] {
-        if hit.match_info.field == "name" { &hit.match_info.ranges } else { &[] }
+        if hit.match_info.field == "name" {
+            &hit.match_info.ranges
+        } else {
+            &[]
+        }
     }
 
     fn badge(&self, kind: &str, side: f32) -> AnyElement {
@@ -666,20 +750,30 @@ impl Finder {
         } else {
             hit.thumb.as_ref().map(PathBuf::from)
         };
-        let Some(source) = source else { return self.badge(&hit.kind, side) };
+        let Some(source) = source else {
+            return self.badge(&hit.kind, side);
+        };
         let kind = hit.kind.clone();
         let pal = self.pal;
         img(source)
             .size_full()
-            .object_fit(if full { ObjectFit::Contain } else { ObjectFit::Cover })
+            .object_fit(if full {
+                ObjectFit::Contain
+            } else {
+                ObjectFit::Cover
+            })
             .with_fallback(move || fallback_badge(pal, &kind, side))
             .into_any_element()
     }
 
     fn render_search(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let pal = self.pal;
-        let chips: Vec<(String, String)> =
-            self.query.folded.iter().map(|c| (c.id.clone(), fmt::clean_line(&c.label))).collect();
+        let chips: Vec<(String, String)> = self
+            .query
+            .folded
+            .iter()
+            .map(|c| (c.id.clone(), fmt::clean_line(&c.label)))
+            .collect();
         let placeholder = if chips.is_empty() { PLACEHOLDER } else { "" };
         let count = match self.results.hits.len() {
             0 => String::new(),
@@ -694,7 +788,13 @@ impl Finder {
             .flex()
             .items_center()
             .gap(px(10.))
-            .child(svg().path("search.svg").size(px(17.)).flex_none().text_color(pal.dim))
+            .child(
+                svg()
+                    .path("search.svg")
+                    .size(px(17.))
+                    .flex_none()
+                    .text_color(pal.dim),
+            )
             .children(chips.into_iter().map(|(id, label)| {
                 let remove = id.clone();
                 div()
@@ -760,12 +860,24 @@ impl Finder {
                         selection: pal.accent.opacity(0.32),
                     }),
             )
-            .child(div().flex_none().font_family(MONO).text_size(px(11.5)).text_color(pal.faint).child(count))
+            .child(
+                div()
+                    .flex_none()
+                    .font_family(MONO)
+                    .text_size(px(11.5))
+                    .text_color(pal.faint)
+                    .child(count),
+            )
     }
 
     fn render_filters(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let pal = self.pal;
-        let live: Vec<String> = self.query.live.iter().map(|c| fmt::clean_line(&c.label)).collect();
+        let live: Vec<String> = self
+            .query
+            .live
+            .iter()
+            .map(|c| fmt::clean_line(&c.label))
+            .collect();
         let open = self.menu.map(|(m, _)| m);
         div()
             .flex_none()
@@ -774,35 +886,45 @@ impl Finder {
             .flex()
             .items_center()
             .gap(px(6.))
-            .children([Menu::Type, Menu::Source, Menu::When].into_iter().map(|menu| {
-                let active = open == Some(menu);
-                div()
-                    .id(SharedString::from(format!("add-{}", menu.label())))
-                    .h(px(24.))
-                    .px(px(9.))
-                    .rounded(px(12.))
-                    .border_1()
-                    .border_color(if active { pal.accent_ring } else { pal.hairline })
-                    .when(active, |d| d.bg(pal.accent_wash))
-                    .flex()
-                    .items_center()
-                    .gap(px(5.))
-                    .text_size(px(12.))
-                    .text_color(if active { pal.text } else { pal.dim })
-                    .cursor_pointer()
-                    .hover(|s| s.bg(pal.raised).text_color(pal.text))
-                    .child(svg().path("plus.svg").size(px(10.)).text_color(pal.dim))
-                    .child(menu.label())
-                    .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
-                        this.menu = match this.menu {
-                            Some((m, _)) if m == menu => None,
-                            _ => Some((menu, ev.position() + point(px(-8.), px(14.)))),
-                        };
-                        cx.stop_propagation();
-                        cx.notify();
-                    }))
-            }))
-            .when(!live.is_empty(), |d| d.child(div().w(px(1.)).h(px(14.)).mx(px(4.)).bg(pal.hairline)))
+            .children(
+                [Menu::Type, Menu::Source, Menu::When]
+                    .into_iter()
+                    .map(|menu| {
+                        let active = open == Some(menu);
+                        div()
+                            .id(SharedString::from(format!("add-{}", menu.label())))
+                            .h(px(24.))
+                            .px(px(9.))
+                            .rounded(px(12.))
+                            .border_1()
+                            .border_color(if active {
+                                pal.accent_ring
+                            } else {
+                                pal.hairline
+                            })
+                            .when(active, |d| d.bg(pal.accent_wash))
+                            .flex()
+                            .items_center()
+                            .gap(px(5.))
+                            .text_size(px(12.))
+                            .text_color(if active { pal.text } else { pal.dim })
+                            .cursor_pointer()
+                            .hover(|s| s.bg(pal.raised).text_color(pal.text))
+                            .child(svg().path("plus.svg").size(px(10.)).text_color(pal.dim))
+                            .child(menu.label())
+                            .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
+                                this.menu = match this.menu {
+                                    Some((m, _)) if m == menu => None,
+                                    _ => Some((menu, ev.position() + point(px(-8.), px(14.)))),
+                                };
+                                cx.stop_propagation();
+                                cx.notify();
+                            }))
+                    }),
+            )
+            .when(!live.is_empty(), |d| {
+                d.child(div().w(px(1.)).h(px(14.)).mx(px(4.)).bg(pal.hairline))
+            })
             .children(live.into_iter().map(|label| {
                 div()
                     .h(px(24.))
@@ -824,10 +946,14 @@ impl Finder {
         uniform_list(
             "results",
             count,
-            cx.processor(|this: &mut Finder, range: std::ops::Range<usize>, _window, cx| {
-                let now = now();
-                range.map(|i| this.render_row(i, now, cx)).collect::<Vec<_>>()
-            }),
+            cx.processor(
+                |this: &mut Finder, range: std::ops::Range<usize>, _window, cx| {
+                    let now = now();
+                    range
+                        .map(|i| this.render_row(i, now, cx))
+                        .collect::<Vec<_>>()
+                },
+            ),
         )
         .track_scroll(self.scroll.clone())
         .size_full()
@@ -851,13 +977,24 @@ impl Finder {
                     .px(px(8.))
                     .rounded(px(10.))
                     .border_1()
-                    .border_color(if selected { pal.accent_ring } else { gpui::transparent_black() })
+                    .border_color(if selected {
+                        pal.accent_ring
+                    } else {
+                        gpui::transparent_black()
+                    })
                     .when(selected, |d| d.bg(pal.accent_wash))
                     .when(!selected, |d| d.hover(|s| s.bg(pal.raised)))
                     .flex()
                     .items_center()
                     .gap(px(11.))
-                    .child(div().flex_none().size(px(34.)).rounded(px(8.)).overflow_hidden().child(self.art(hit, 34., false)))
+                    .child(
+                        div()
+                            .flex_none()
+                            .size(px(34.))
+                            .rounded(px(8.))
+                            .overflow_hidden()
+                            .child(self.art(hit, 34., false)),
+                    )
                     .child(
                         div()
                             .flex_1()
@@ -883,8 +1020,17 @@ impl Finder {
                                     .text_size(px(11.))
                                     .text_color(pal.faint)
                                     .whitespace_nowrap()
-                                    .child(div().flex_1().min_w_0().overflow_hidden().text_ellipsis().child(folder))
-                                    .when(!age.is_empty(), |d| d.child(div().flex_none().child(age))),
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .overflow_hidden()
+                                            .text_ellipsis()
+                                            .child(folder),
+                                    )
+                                    .when(!age.is_empty(), |d| {
+                                        d.child(div().flex_none().child(age))
+                                    }),
                             ),
                     ),
             )
@@ -904,9 +1050,13 @@ impl Finder {
         uniform_list(
             "grid",
             rows,
-            cx.processor(|this: &mut Finder, range: std::ops::Range<usize>, _window, cx| {
-                range.map(|r| this.render_grid_row(r, cx)).collect::<Vec<_>>()
-            }),
+            cx.processor(
+                |this: &mut Finder, range: std::ops::Range<usize>, _window, cx| {
+                    range
+                        .map(|r| this.render_grid_row(r, cx))
+                        .collect::<Vec<_>>()
+                },
+            ),
         )
         .track_scroll(self.scroll.clone())
         .size_full()
@@ -926,54 +1076,67 @@ impl Finder {
             .children((start..end).map(|i| {
                 let hit = &self.results.hits[i];
                 let selected = i == self.results.selected;
-                div().flex_none().w(relative(1. / GRID_COLS as f32)).h_full().p(px(5.)).child(
-                    div()
-                        .id(("tile", i))
-                        .size_full()
-                        .p(px(5.))
-                        .rounded(px(12.))
-                        .border_1()
-                        .border_color(if selected { pal.accent_ring } else { pal.hairline })
-                        .bg(if selected { pal.accent_wash } else { pal.raised })
-                        .when(!selected, |d| d.hover(|s| s.bg(pal.raised_hi)))
-                        .flex()
-                        .flex_col()
-                        .gap(px(5.))
-                        .child(
-                            div()
-                                .relative()
-                                .flex_1()
-                                .min_h_0()
-                                .rounded(px(8.))
-                                .overflow_hidden()
-                                .bg(rgba(0x00000040))
-                                .child(
-                                    div()
-                                        .absolute()
-                                        .inset_0()
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .child(self.art(hit, 44., false)),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .px(px(3.))
-                                .text_size(px(11.5))
-                                .text_color(if selected { pal.text } else { pal.dim })
-                                .whitespace_nowrap()
-                                .overflow_hidden()
-                                .text_ellipsis()
-                                .child(self.highlighted(&hit.name, Self::name_ranges(hit))),
-                        )
-                        .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
-                            this.select_index(i, cx);
-                            if ev.click_count() >= 2 {
-                                this.open_selected(window, cx);
-                            }
-                        })),
-                )
+                div()
+                    .flex_none()
+                    .w(relative(1. / GRID_COLS as f32))
+                    .h_full()
+                    .p(px(5.))
+                    .child(
+                        div()
+                            .id(("tile", i))
+                            .size_full()
+                            .p(px(5.))
+                            .rounded(px(12.))
+                            .border_1()
+                            .border_color(if selected {
+                                pal.accent_ring
+                            } else {
+                                pal.hairline
+                            })
+                            .bg(if selected {
+                                pal.accent_wash
+                            } else {
+                                pal.raised
+                            })
+                            .when(!selected, |d| d.hover(|s| s.bg(pal.raised_hi)))
+                            .flex()
+                            .flex_col()
+                            .gap(px(5.))
+                            .child(
+                                div()
+                                    .relative()
+                                    .flex_1()
+                                    .min_h_0()
+                                    .rounded(px(8.))
+                                    .overflow_hidden()
+                                    .bg(rgba(0x00000040))
+                                    .child(
+                                        div()
+                                            .absolute()
+                                            .inset_0()
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .child(self.art(hit, 44., false)),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .px(px(3.))
+                                    .text_size(px(11.5))
+                                    .text_color(if selected { pal.text } else { pal.dim })
+                                    .whitespace_nowrap()
+                                    .overflow_hidden()
+                                    .text_ellipsis()
+                                    .child(self.highlighted(&hit.name, Self::name_ranges(hit))),
+                            )
+                            .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
+                                this.select_index(i, cx);
+                                if ev.click_count() >= 2 {
+                                    this.open_selected(window, cx);
+                                }
+                            })),
+                    )
             }))
             .into_any_element()
     }
@@ -993,13 +1156,28 @@ impl Finder {
             meta.push(age);
         }
         let origin = hit.origin.as_ref().filter(|o| !o.label.is_empty());
-        let linked = origin.and_then(|o| o.url.as_deref()).and_then(fmt::safe_web_url).is_some();
+        let linked = origin
+            .and_then(|o| o.url.as_deref())
+            .and_then(fmt::safe_web_url)
+            .is_some();
         let snippet = hit.snippet.trim();
         let body_ranges: &[[usize; 2]] =
-            if hit.match_info.field == "body" && snippet.len() == hit.snippet.len() { &hit.match_info.ranges } else { &[] };
-        let dups = self.dups.as_ref().filter(|(p, _)| *p == hit.path).map(|(_, paths)| {
-            paths.iter().filter(|p| **p != hit.path).map(|p| fmt::tilde(p, &self.home)).collect::<Vec<_>>()
-        });
+            if hit.match_info.field == "body" && snippet.len() == hit.snippet.len() {
+                &hit.match_info.ranges
+            } else {
+                &[]
+            };
+        let dups = self
+            .dups
+            .as_ref()
+            .filter(|(p, _)| *p == hit.path)
+            .map(|(_, paths)| {
+                paths
+                    .iter()
+                    .filter(|p| **p != hit.path)
+                    .map(|p| fmt::tilde(p, &self.home))
+                    .collect::<Vec<_>>()
+            });
 
         div()
             .flex_1()
@@ -1037,7 +1215,13 @@ impl Finder {
                     .items_center()
                     .gap(px(8.))
                     .flex_wrap()
-                    .child(div().font_family(MONO).text_size(px(11.5)).text_color(pal.dim).child(meta.join("  ·  ")))
+                    .child(
+                        div()
+                            .font_family(MONO)
+                            .text_size(px(11.5))
+                            .text_color(pal.dim)
+                            .child(meta.join("  ·  ")),
+                    )
                     .when_some(origin, |d, o| {
                         d.child(
                             div()
@@ -1056,10 +1240,14 @@ impl Finder {
                                 .child(format!("from {}", fmt::clean_line(&o.label)))
                                 .when(linked, |d| {
                                     d.cursor_pointer()
-                                        .hover(|s| s.text_color(pal.text).border_color(pal.accent_ring))
-                                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                                            this.open_origin(window, cx);
-                                        }))
+                                        .hover(|s| {
+                                            s.text_color(pal.text).border_color(pal.accent_ring)
+                                        })
+                                        .on_click(cx.listener(
+                                            |this, _: &ClickEvent, window, cx| {
+                                                this.open_origin(window, cx);
+                                            },
+                                        ))
                                 }),
                         )
                     }),
@@ -1072,7 +1260,10 @@ impl Finder {
                     .whitespace_nowrap()
                     .overflow_hidden()
                     .text_ellipsis()
-                    .child(fmt::clean_line(&fmt::tilde(&fmt::parent_dir(&hit.path), &self.home))),
+                    .child(fmt::clean_line(&fmt::tilde(
+                        &fmt::parent_dir(&hit.path),
+                        &self.home,
+                    ))),
             )
             .when(!snippet.is_empty(), |d| {
                 d.child(
@@ -1096,7 +1287,13 @@ impl Finder {
                         .flex_col()
                         .gap(px(3.))
                         .pt(px(4.))
-                        .child(div().text_size(px(11.5)).font_weight(FontWeight::SEMIBOLD).text_color(pal.text).child(head))
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(pal.text)
+                                .child(head),
+                        )
                         .children(others.into_iter().take(5).map(|p| {
                             div()
                                 .font_family(MONO)
@@ -1117,7 +1314,10 @@ impl Finder {
         let (title, sub) = if !self.ready && self.backend.is_some() {
             ("", "")
         } else if self.query.is_blank() {
-            ("Nothing indexed yet", "Run kura index, then search by name, type, source or date")
+            (
+                "Nothing indexed yet",
+                "Run kura index, then search by name, type, source or date",
+            )
         } else {
             ("No files match", "Try fewer words, or remove a filter")
         };
@@ -1128,7 +1328,13 @@ impl Finder {
             .items_center()
             .justify_center()
             .gap(px(6.))
-            .child(div().text_size(px(14.)).font_weight(FontWeight::MEDIUM).text_color(pal.dim).child(title))
+            .child(
+                div()
+                    .text_size(px(14.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(pal.dim)
+                    .child(title),
+            )
             .child(div().text_size(px(12.)).text_color(pal.faint).child(sub))
             .into_any_element()
     }
@@ -1146,28 +1352,40 @@ impl Finder {
             .items_center()
             .justify_between()
             .text_size(px(11.))
-            .child(div().flex().items_center().gap(px(12.)).children(HINTS.iter().map(|(k, label)| {
-                let label = if *k == "Tab" && view == View::Grid { "List" } else { label };
+            .child(
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(5.))
-                    .child(
+                    .gap(px(12.))
+                    .children(HINTS.iter().map(|(k, label)| {
+                        let label = if *k == "Tab" && view == View::Grid {
+                            "List"
+                        } else {
+                            label
+                        };
                         div()
-                            .px(px(5.))
-                            .h(px(17.))
-                            .rounded(px(4.))
-                            .bg(pal.raised)
                             .flex()
                             .items_center()
-                            .font_family(MONO)
-                            .text_size(px(10.))
-                            .text_color(pal.dim)
-                            .child(*k),
-                    )
-                    .child(div().text_color(pal.faint).child(label))
-            })))
-            .when_some(self.flash.clone(), |d, msg| d.child(div().text_color(pal.text).child(msg)))
+                            .gap(px(5.))
+                            .child(
+                                div()
+                                    .px(px(5.))
+                                    .h(px(17.))
+                                    .rounded(px(4.))
+                                    .bg(pal.raised)
+                                    .flex()
+                                    .items_center()
+                                    .font_family(MONO)
+                                    .text_size(px(10.))
+                                    .text_color(pal.dim)
+                                    .child(*k),
+                            )
+                            .child(div().text_color(pal.faint).child(label))
+                    })),
+            )
+            .when_some(self.flash.clone(), |d, msg| {
+                d.child(div().text_color(pal.text).child(msg))
+            })
     }
 
     fn render_menu(&self, menu: Menu, at: Point<Pixels>, cx: &mut Context<Self>) -> AnyElement {
@@ -1213,7 +1431,9 @@ impl Finder {
 
     fn render_quicklook(&self, cx: &mut Context<Self>) -> AnyElement {
         let pal = self.pal;
-        let Some(hit) = self.results.current() else { return div().into_any_element() };
+        let Some(hit) = self.results.current() else {
+            return div().into_any_element();
+        };
         let has_art = hit.thumb.is_some() || fmt::is_visual(&hit.kind);
         let snippet = hit.snippet.trim();
         div()
@@ -1265,7 +1485,12 @@ impl Finder {
                                             .text_size(px(12.5))
                                             .line_height(px(19.))
                                             .text_color(pal.dim)
-                                            .child(snippet.chars().filter(|c| !c.is_control() || *c == '\n').collect::<String>()),
+                                            .child(
+                                                snippet
+                                                    .chars()
+                                                    .filter(|c| !c.is_control() || *c == '\n')
+                                                    .collect::<String>(),
+                                            ),
                                     )
                                 } else {
                                     d.child(self.badge(&hit.kind, 96.))
@@ -1295,7 +1520,10 @@ impl Finder {
                                     .font_family(MONO)
                                     .text_size(px(11.))
                                     .text_color(pal.faint)
-                                    .child(format!("{}  ·  Space to close", fmt::human_size(hit.size))),
+                                    .child(format!(
+                                        "{}  ·  Space to close",
+                                        fmt::human_size(hit.size)
+                                    )),
                             ),
                     ),
             )
@@ -1339,7 +1567,10 @@ impl gpui::Render for Finder {
         let body = if !has_hits {
             self.render_empty()
         } else if view == View::Grid {
-            div().size_full().child(self.render_grid(cx)).into_any_element()
+            div()
+                .size_full()
+                .child(self.render_grid(cx))
+                .into_any_element()
         } else {
             div()
                 .size_full()
@@ -1396,33 +1627,41 @@ impl gpui::Render for Finder {
 }
 
 pub fn run(mut toggles: UnboundedReceiver<()>) {
-    Application::new().with_assets(Icons).run(move |cx: &mut App| {
-        let bounds = Bounds::centered(None, size(px(WIN_W), px(WIN_H)), cx);
-        let options = WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(bounds)),
-            titlebar: Some(TitlebarOptions { title: Some("kura".into()), appears_transparent: true, traffic_light_position: None }),
-            focus: true,
-            show: true,
-            kind: WindowKind::PopUp,
-            is_movable: false,
-            is_resizable: false,
-            is_minimizable: false,
-            window_background: WindowBackgroundAppearance::Transparent,
-            app_id: Some("kura".into()),
-            window_min_size: Some(size(px(WIN_W), px(WIN_H))),
-            window_decorations: Some(WindowDecorations::Client),
-            ..Default::default()
-        };
-        let Ok(handle) = cx.open_window(options, |window, cx| cx.new(|cx| Finder::new(window, cx))) else {
-            cx.quit();
-            return;
-        };
-        cx.activate(true);
-        cx.spawn(async move |cx| {
-            if toggles.next().await.is_some() {
-                let _ = handle.update(cx, |finder, window, cx| finder.close(window, cx));
-            }
-        })
-        .detach();
-    });
+    Application::new()
+        .with_assets(Icons)
+        .run(move |cx: &mut App| {
+            let bounds = Bounds::centered(None, size(px(WIN_W), px(WIN_H)), cx);
+            let options = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                titlebar: Some(TitlebarOptions {
+                    title: Some("kura".into()),
+                    appears_transparent: true,
+                    traffic_light_position: None,
+                }),
+                focus: true,
+                show: true,
+                kind: WindowKind::PopUp,
+                is_movable: false,
+                is_resizable: false,
+                is_minimizable: false,
+                window_background: WindowBackgroundAppearance::Transparent,
+                app_id: Some("kura".into()),
+                window_min_size: Some(size(px(WIN_W), px(WIN_H))),
+                window_decorations: Some(WindowDecorations::Client),
+                ..Default::default()
+            };
+            let Ok(handle) =
+                cx.open_window(options, |window, cx| cx.new(|cx| Finder::new(window, cx)))
+            else {
+                cx.quit();
+                return;
+            };
+            cx.activate(true);
+            cx.spawn(async move |cx| {
+                if toggles.next().await.is_some() {
+                    let _ = handle.update(cx, |finder, window, cx| finder.close(window, cx));
+                }
+            })
+            .detach();
+        });
 }

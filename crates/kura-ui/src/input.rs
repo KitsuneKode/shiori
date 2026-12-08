@@ -1,8 +1,9 @@
 use crate::app::Finder;
 use gpui::{
-    App, Bounds, Context, ElementId, ElementInputHandler, Entity, EntityInputHandler, GlobalElementId, Hsla,
-    IntoElement, LayoutId, PaintQuad, Pixels, Point, ShapedLine, SharedString, Style, TextRun, UTF16Selection,
-    UnderlineStyle, Window, fill, point, px, relative, size,
+    App, Bounds, Context, ElementId, ElementInputHandler, Entity, EntityInputHandler,
+    GlobalElementId, Hsla, IntoElement, LayoutId, PaintQuad, Pixels, Point, ShapedLine,
+    SharedString, Style, TextRun, UTF16Selection, UnderlineStyle, Window, fill, point, px,
+    relative, size,
 };
 use std::ops::Range;
 
@@ -18,7 +19,11 @@ pub struct Field {
 
 impl Field {
     pub fn cursor(&self) -> usize {
-        if self.reversed { self.sel.start } else { self.sel.end }
+        if self.reversed {
+            self.sel.start
+        } else {
+            self.sel.end
+        }
     }
 
     pub fn has_selection(&self) -> bool {
@@ -58,11 +63,17 @@ impl Field {
     }
 
     pub fn prev_boundary(&self, offset: usize) -> usize {
-        self.text[..offset].char_indices().next_back().map_or(0, |(i, _)| i)
+        self.text[..offset]
+            .char_indices()
+            .next_back()
+            .map_or(0, |(i, _)| i)
     }
 
     pub fn next_boundary(&self, offset: usize) -> usize {
-        self.text[offset..].chars().next().map_or(self.text.len(), |c| offset + c.len_utf8())
+        self.text[offset..]
+            .chars()
+            .next()
+            .map_or(self.text.len(), |c| offset + c.len_utf8())
     }
 
     pub fn prev_word(&self, offset: usize) -> usize {
@@ -91,12 +102,20 @@ impl Field {
     }
 
     pub fn home(&mut self, extend: bool) {
-        if extend { self.select_to(0) } else { self.move_to(0) }
+        if extend {
+            self.select_to(0)
+        } else {
+            self.move_to(0)
+        }
     }
 
     pub fn end(&mut self, extend: bool) {
         let end = self.text.len();
-        if extend { self.select_to(end) } else { self.move_to(end) }
+        if extend {
+            self.select_to(end)
+        } else {
+            self.move_to(end)
+        }
     }
 
     pub fn select_all(&mut self) {
@@ -105,8 +124,13 @@ impl Field {
     }
 
     pub fn replace(&mut self, range: Option<Range<usize>>, new: &str) {
-        let range = range.or_else(|| self.marked.clone()).unwrap_or_else(|| self.sel.clone());
-        let new: String = new.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
+        let range = range
+            .or_else(|| self.marked.clone())
+            .unwrap_or_else(|| self.sel.clone());
+        let new: String = new
+            .chars()
+            .map(|c| if c.is_control() { ' ' } else { c })
+            .collect();
         self.text.replace_range(range.clone(), &new);
         let at = range.start + new.len();
         self.sel = at..at;
@@ -120,7 +144,11 @@ impl Field {
             if c == 0 {
                 return false;
             }
-            let from = if word { self.prev_word(c) } else { self.prev_boundary(c) };
+            let from = if word {
+                self.prev_word(c)
+            } else {
+                self.prev_boundary(c)
+            };
             self.sel = from..c;
         }
         self.replace(None, "");
@@ -180,7 +208,8 @@ impl Field {
         if self.text.is_empty() {
             return 0;
         }
-        line.closest_index_for_x(p.x - bounds.left()).min(self.text.len())
+        line.closest_index_for_x(p.x - bounds.left())
+            .min(self.text.len())
     }
 }
 
@@ -198,19 +227,36 @@ impl EntityInputHandler for Finder {
         Some(f.text[r].to_string())
     }
 
-    fn selected_text_range(&mut self, _: bool, _: &mut Window, _: &mut Context<Self>) -> Option<UTF16Selection> {
-        Some(UTF16Selection { range: self.field.range_to_utf16(&self.field.sel), reversed: self.field.reversed })
+    fn selected_text_range(
+        &mut self,
+        _: bool,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<UTF16Selection> {
+        Some(UTF16Selection {
+            range: self.field.range_to_utf16(&self.field.sel),
+            reversed: self.field.reversed,
+        })
     }
 
     fn marked_text_range(&self, _: &mut Window, _: &mut Context<Self>) -> Option<Range<usize>> {
-        self.field.marked.as_ref().map(|r| self.field.range_to_utf16(r))
+        self.field
+            .marked
+            .as_ref()
+            .map(|r| self.field.range_to_utf16(r))
     }
 
     fn unmark_text(&mut self, _: &mut Window, _: &mut Context<Self>) {
         self.field.marked = None;
     }
 
-    fn replace_text_in_range(&mut self, range: Option<Range<usize>>, text: &str, _: &mut Window, cx: &mut Context<Self>) {
+    fn replace_text_in_range(
+        &mut self,
+        range: Option<Range<usize>>,
+        text: &str,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if !self.accepts_text() {
             return;
         }
@@ -239,7 +285,10 @@ impl EntityInputHandler for Finder {
         f.marked = (!text.is_empty()).then(|| range.start..range.start + text.len());
         f.sel = new_sel
             .map(|r| {
-                let local = Field { text: text.to_string(), ..Default::default() };
+                let local = Field {
+                    text: text.to_string(),
+                    ..Default::default()
+                };
                 let r = local.range_from_utf16(&r);
                 range.start + r.start..range.start + r.end
             })
@@ -263,7 +312,12 @@ impl EntityInputHandler for Finder {
         ))
     }
 
-    fn character_index_for_point(&mut self, p: Point<Pixels>, _: &mut Window, _: &mut Context<Self>) -> Option<usize> {
+    fn character_index_for_point(
+        &mut self,
+        p: Point<Pixels>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<usize> {
         let local = self.field.bounds?.localize(&p)?;
         let line = self.field.layout.as_ref()?;
         let idx = line.index_for_x(p.x - local.x)?;
@@ -331,24 +385,42 @@ impl gpui::Element for SearchText {
         let f = &self.view.read(cx).field;
         let style = window.text_style();
         let empty = f.text.is_empty();
-        let shown: SharedString = if empty { self.placeholder.clone() } else { f.text.clone().into() };
+        let shown: SharedString = if empty {
+            self.placeholder.clone()
+        } else {
+            f.text.clone().into()
+        };
         let base = TextRun {
             len: shown.len(),
             font: style.font(),
-            color: if empty { self.placeholder_color } else { self.text_color },
+            color: if empty {
+                self.placeholder_color
+            } else {
+                self.text_color
+            },
             background_color: None,
             underline: None,
             strikethrough: None,
         };
         let runs = match f.marked.as_ref().filter(|_| !empty) {
             Some(m) => [
-                TextRun { len: m.start, ..base.clone() },
                 TextRun {
-                    len: m.end - m.start,
-                    underline: Some(UnderlineStyle { color: Some(self.text_color), thickness: px(1.), wavy: false }),
+                    len: m.start,
                     ..base.clone()
                 },
-                TextRun { len: shown.len() - m.end, ..base },
+                TextRun {
+                    len: m.end - m.start,
+                    underline: Some(UnderlineStyle {
+                        color: Some(self.text_color),
+                        thickness: px(1.),
+                        wavy: false,
+                    }),
+                    ..base.clone()
+                },
+                TextRun {
+                    len: shown.len() - m.end,
+                    ..base
+                },
             ]
             .into_iter()
             .filter(|r| r.len > 0)
@@ -356,16 +428,35 @@ impl gpui::Element for SearchText {
             None => vec![base],
         };
         let font_size = style.font_size.to_pixels(window.rem_size());
-        let line = window.text_system().shape_line(shown, font_size, &runs, None);
+        let line = window
+            .text_system()
+            .shape_line(shown, font_size, &runs, None);
         let (selection, caret) = if f.sel.is_empty() {
-            let x = if empty { px(0.) } else { line.x_for_index(f.cursor()) };
-            (None, Some(fill(Bounds::new(point(bounds.left() + x, bounds.top() + px(1.)), size(px(1.5), bounds.size.height - px(2.))), self.caret)))
+            let x = if empty {
+                px(0.)
+            } else {
+                line.x_for_index(f.cursor())
+            };
+            (
+                None,
+                Some(fill(
+                    Bounds::new(
+                        point(bounds.left() + x, bounds.top() + px(1.)),
+                        size(px(1.5), bounds.size.height - px(2.)),
+                    ),
+                    self.caret,
+                )),
+            )
         } else {
             let a = point(bounds.left() + line.x_for_index(f.sel.start), bounds.top());
             let b = point(bounds.left() + line.x_for_index(f.sel.end), bounds.bottom());
             (Some(fill(Bounds::from_corners(a, b), self.selection)), None)
         };
-        Prepaint { line: Some(line), caret, selection }
+        Prepaint {
+            line: Some(line),
+            caret,
+            selection,
+        }
     }
 
     fn paint(
@@ -379,11 +470,17 @@ impl gpui::Element for SearchText {
         cx: &mut App,
     ) {
         let focus = self.view.read(cx).focus.clone();
-        window.handle_input(&focus, ElementInputHandler::new(bounds, self.view.clone()), cx);
+        window.handle_input(
+            &focus,
+            ElementInputHandler::new(bounds, self.view.clone()),
+            cx,
+        );
         if let Some(sel) = prepaint.selection.take() {
             window.paint_quad(sel);
         }
-        let Some(line) = prepaint.line.take() else { return };
+        let Some(line) = prepaint.line.take() else {
+            return;
+        };
         let _ = line.paint(bounds.origin, window.line_height(), window, cx);
         if focus.is_focused(window)
             && let Some(caret) = prepaint.caret.take()

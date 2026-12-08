@@ -15,7 +15,9 @@ static SOCKET: OnceLock<PathBuf> = OnceLock::new();
 static RELEASED: AtomicBool = AtomicBool::new(false);
 
 fn uid() -> u32 {
-    std::fs::metadata("/proc/self").map(|m| std::os::unix::fs::MetadataExt::uid(&m)).unwrap_or(0)
+    std::fs::metadata("/proc/self")
+        .map(|m| std::os::unix::fs::MetadataExt::uid(&m))
+        .unwrap_or(0)
 }
 
 fn signal_running(sock: &Path) -> bool {
@@ -59,12 +61,14 @@ fn on_signals() {
     let Ok(mut signals) = signal_hook::iterator::Signals::new([SIGTERM, SIGINT, SIGHUP]) else {
         return;
     };
-    let _ = std::thread::Builder::new().name("kura-signals".into()).spawn(move || {
-        if let Some(sig) = signals.forever().next() {
-            release_socket();
-            std::process::exit(128 + sig);
-        }
-    });
+    let _ = std::thread::Builder::new()
+        .name("kura-signals".into())
+        .spawn(move || {
+            if let Some(sig) = signals.forever().next() {
+                release_socket();
+                std::process::exit(128 + sig);
+            }
+        });
 }
 
 fn main() -> ExitCode {
@@ -81,7 +85,11 @@ fn main() -> ExitCode {
     }
     let (toggle_tx, toggle_rx) = unbounded();
     if listen(&sock, toggle_tx).is_none() {
-        return if signal_running(&sock) { ExitCode::SUCCESS } else { ExitCode::FAILURE };
+        return if signal_running(&sock) {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::FAILURE
+        };
     }
     let _ = SOCKET.set(sock);
     on_signals();
