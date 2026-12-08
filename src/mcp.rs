@@ -5,6 +5,7 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use serde_json::{Value, json};
 use std::fs::File;
 use std::io::{self, BufRead, Read, Write};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 const SUPPORTED_VERSIONS: [&str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
@@ -12,6 +13,11 @@ const PARSE_ERROR: i64 = -32700;
 const INVALID_REQUEST: i64 = -32600;
 const METHOD_NOT_FOUND: i64 = -32601;
 const INVALID_PARAMS: i64 = -32602;
+const INTERNAL_ERROR: i64 = -32603;
+const RESOURCE_NOT_FOUND: i64 = -32002;
+const RESOURCE_LIMIT: usize = 15;
+const JSON_MIME: &str = "application/json";
+const NO_INDEX: &str = "No kura index yet. Run `kura index` to build it, then try again.";
 const KINDS: [&str; 6] = ["all", "file", "screenshot", "meeting", "dictation", "note"];
 const SOURCE_KINDS: [&str; 4] = ["screenshot", "meeting", "dictation", "note"];
 const SNIPPET_MAX: usize = 240;
@@ -23,17 +29,51 @@ const TEXT_EXTS: [&str; 16] = [
     "qml", "sh",
 ];
 
+type FileIdentity = (u64, u64);
+
 pub struct Server {
     db_path: PathBuf,
-    conn: Option<Connection>,
+    conn: Option<(Connection, FileIdentity)>,
 }
 
 struct ToolError(String);
 
 type ToolResult = std::result::Result<Value, ToolError>;
 
+struct RpcFailure {
+    code: i64,
+    message: String,
+    data: Option<Value>,
+}
+
+impl RpcFailure {
+    fn new(code: i64, message: impl Into<String>) -> RpcFailure {
+        RpcFailure {
+            code,
+            message: message.into(),
+            data: None,
+        }
+    }
+
+    fn resource_not_found(uri: &str) -> RpcFailure {
+        RpcFailure {
+            code: RESOURCE_NOT_FOUND,
+            message: "Resource not found".into(),
+            data: Some(json!({ "uri": uri })),
+        }
+    }
+}
+
 fn rpc_error(id: Value, code: i64, message: &str) -> Value {
     json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message } })
+}
+
+fn rpc_failure(id: Value, failure: RpcFailure) -> Value {
+    let mut error = json!({ "code": failure.code, "message": failure.message });
+    if let Some(data) = failure.data {
+        error["data"] = data;
+    }
+    json!({ "jsonrpc": "2.0", "id": id, "error": error })
 }
 
 fn rpc_result(id: Value, result: Value) -> Value {
@@ -52,6 +92,73 @@ fn bounded(text: &str, max_chars: usize) -> (String, bool) {
 
 fn iso_time(epoch: i64) -> Option<String> {
     chrono::DateTime::from_timestamp(epoch, 0).map(|d| d.with_timezone(&chrono::Local).to_rfc3339())
+}
+
+fn results_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "count": { "type": "integer", "minimum": 0, "description": "Number of entries in `results`." },
+            "results": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "id": { "type": "integer", "description": "Stable index id; pass to kura_get_context or read kura://item/{id}." },
+                        "uri": { "type": "string", "description": "Absolute path, or a source uri such as voxtype-meeting:<id>." },
+                        "kind": { "type": "string", "description": "Index kind: screenshot, meeting, dictation, note, document, image, pdf, code, …" },
+                        "source": { "type": "string", "description": "Indexer that produced the item (file, voxtype-meeting, reaper-notes, …)." },
+                        "title": { "type": "string", "description": "Redacted title, at most 160 characters plus an ellipsis." },
+                        "timestamp": { "type": "integer", "description": "Modification time, Unix seconds." },
+                        "time": { "type": ["string", "null"], "description": "Local RFC 3339 form of `timestamp`." },
+                        "snippet": { "type": "string", "description": "Redacted excerpt, at most 240 characters plus an ellipsis." },
+                        "score": { "type": "number", "description": "Relevance or frecency score; higher ranks first." },
+                        "origin": { "type": ["string", "null"], "description": "Where the item came from (e.g. a download site), if known." }
+                    },
+                    "required": ["id", "uri", "kind", "source", "title", "timestamp", "time", "snippet", "score", "origin"],
+                    "additionalProperties": false
+                }
+            }
+        },
+        "required": ["count", "results"],
+        "additionalProperties": false
+    })
+}
+
+fn context_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "id": { "type": "integer" },
+            "uri": { "type": "string" },
+            "title": { "type": "string", "description": "Redacted title, at most 160 characters plus an ellipsis." },
+            "kind": { "type": "string" },
+            "source": { "type": "string" },
+            "size": { "type": "integer", "minimum": 0, "description": "Size in bytes." },
+            "timestamp": { "type": "integer", "description": "Modification time, Unix seconds." },
+            "time": { "type": ["string", "null"], "description": "Local RFC 3339 form of `timestamp`." },
+            "origin": { "type": ["string", "null"] },
+            "origin_url": { "type": ["string", "null"], "description": "Redacted origin URL, if known." },
+            "opens": { "type": "integer", "description": "How many times the item was opened from kura." },
+            "last_open": { "type": ["integer", "null"], "description": "Last open, Unix seconds." },
+            "meta": {
+                "type": ["object", "array", "string", "number", "boolean", "null"],
+                "description": "Source-specific metadata (e.g. duration_secs for meetings), or null."
+            },
+            "excerpt": { "type": ["string", "null"], "description": "Redacted text, at most `max_chars` characters plus an ellipsis." },
+            "excerpt_from": {
+                "type": ["string", "null"],
+                "enum": ["transcript", "dictation", "notes", "ocr", "index", "file", null],
+                "description": "Where the excerpt came from."
+            },
+            "truncated": { "type": "boolean", "description": "Whether the excerpt was cut at `max_chars`." }
+        },
+        "required": [
+            "id", "uri", "title", "kind", "source", "size", "timestamp", "time", "origin",
+            "origin_url", "opens", "last_open", "meta", "excerpt", "excerpt_from", "truncated"
+        ],
+        "additionalProperties": false
+    })
 }
 
 fn tool_specs() -> Value {
@@ -77,6 +184,7 @@ fn tool_specs() -> Value {
                 "required": ["query"],
                 "additionalProperties": false
             },
+            "outputSchema": results_schema(),
             "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false }
         },
         {
@@ -91,6 +199,7 @@ fn tool_specs() -> Value {
                 },
                 "additionalProperties": false
             },
+            "outputSchema": results_schema(),
             "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false }
         },
         {
@@ -106,7 +215,48 @@ fn tool_specs() -> Value {
                 },
                 "additionalProperties": false
             },
+            "outputSchema": context_schema(),
             "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false }
+        }
+    ])
+}
+
+fn resource_specs() -> Value {
+    json!([
+        {
+            "uri": "kura://status",
+            "name": "status",
+            "title": "Index status",
+            "description": "Read-only summary of the local kura index: schema version, item counts by kind, newest item time and database size.",
+            "mimeType": JSON_MIME,
+            "annotations": { "audience": ["assistant", "user"], "priority": 0.5 }
+        },
+        {
+            "uri": "kura://recent",
+            "name": "recent",
+            "title": "Recent items",
+            "description": "The 15 most recent and most often opened items, redacted and bounded like kura_recent.",
+            "mimeType": JSON_MIME,
+            "annotations": { "audience": ["assistant"], "priority": 0.7 }
+        }
+    ])
+}
+
+fn resource_template_specs() -> Value {
+    json!([
+        {
+            "uriTemplate": "kura://item/{id}",
+            "name": "item",
+            "title": "Item context",
+            "description": "Bounded, redacted metadata and excerpt for one indexed item by its integer id, like kura_get_context.",
+            "mimeType": JSON_MIME
+        },
+        {
+            "uriTemplate": "kura://recent/{kind}",
+            "name": "recent-by-kind",
+            "title": "Recent items of one kind",
+            "description": "The 15 most recent items of one kind: file, screenshot, meeting, dictation or note.",
+            "mimeType": JSON_MIME
         }
     ])
 }
@@ -172,10 +322,16 @@ impl Server {
     }
 
     fn connection(&mut self) -> std::result::Result<&Connection, ToolError> {
-        if self.conn.is_none() {
-            self.conn = Some(open_read_only(&self.db_path)?);
+        let Ok(meta) = std::fs::metadata(&self.db_path) else {
+            self.conn = None;
+            return Err(ToolError(NO_INDEX.into()));
+        };
+        let identity = (meta.dev(), meta.ino());
+        if self.conn.as_ref().is_none_or(|(_, held)| *held != identity) {
+            self.conn = None;
+            self.conn = Some((open_read_only(&self.db_path)?, identity));
         }
-        Ok(self.conn.as_ref().expect("connection just opened"))
+        Ok(&self.conn.as_ref().expect("connection just opened").0)
     }
 
     pub fn handle_line(&mut self, line: &str) -> Option<Value> {
@@ -229,11 +385,19 @@ impl Server {
             "ping" => Ok(json!({})),
             "tools/list" => Ok(json!({ "tools": tool_specs() })),
             "tools/call" => self.call(&params),
-            _ => Err((METHOD_NOT_FOUND, format!("Method not found: {method}"))),
+            "resources/list" => Ok(json!({ "resources": resource_specs() })),
+            "resources/templates/list" => {
+                Ok(json!({ "resourceTemplates": resource_template_specs() }))
+            }
+            "resources/read" => self.read_resource(&params),
+            _ => Err(RpcFailure::new(
+                METHOD_NOT_FOUND,
+                format!("Method not found: {method}"),
+            )),
         };
         Some(match outcome {
             Ok(result) => rpc_result(id, result),
-            Err((code, message)) => rpc_error(id, code, &message),
+            Err(failure) => rpc_failure(id, failure),
         })
     }
 
@@ -244,44 +408,169 @@ impl Server {
             .unwrap_or(SUPPORTED_VERSIONS[0]);
         json!({
             "protocolVersion": version,
-            "capabilities": { "tools": { "listChanged": false } },
+            "capabilities": {
+                "tools": { "listChanged": false },
+                "resources": { "subscribe": false, "listChanged": false },
+            },
             "serverInfo": {
                 "name": "kura",
                 "title": "Shiori (kura) local memory",
                 "version": env!("CARGO_PKG_VERSION"),
             },
-            "instructions": "Read-only access to the user's local Shiori/kura index: files, screenshots (with OCR text), meeting transcripts, clean dictations and capture notes. Use kura_search to find things, kura_recent for what was recent, and kura_get_context to read a bounded, redacted excerpt of one result.",
+            "instructions": "Read-only access to the user's local Shiori/kura index: files, screenshots (with OCR text), meeting transcripts, clean dictations and capture notes. Use kura_search to find things, kura_recent for what was recent, and kura_get_context to read a bounded, redacted excerpt of one result. The same data is readable as resources: kura://status (index summary), kura://recent (and kura://recent/{kind}) and kura://item/{id}.",
         })
     }
 
-    fn call(&mut self, params: &Value) -> std::result::Result<Value, (i64, String)> {
+    fn call(&mut self, params: &Value) -> std::result::Result<Value, RpcFailure> {
         let Some(name) = params.get("name").and_then(Value::as_str) else {
-            return Err((INVALID_PARAMS, "tools/call needs a tool `name`".into()));
+            return Err(RpcFailure::new(
+                INVALID_PARAMS,
+                "tools/call needs a tool `name`",
+            ));
         };
         let args = match params.get("arguments") {
             None | Some(Value::Null) => json!({}),
             Some(v @ Value::Object(_)) => v.clone(),
-            Some(_) => return Err((INVALID_PARAMS, "`arguments` must be an object".into())),
+            Some(_) => {
+                return Err(RpcFailure::new(
+                    INVALID_PARAMS,
+                    "`arguments` must be an object",
+                ));
+            }
         };
         let outcome = match name {
             "kura_search" => self.tool_search(&args),
             "kura_recent" => self.tool_recent(&args),
             "kura_get_context" => self.tool_context(&args),
-            other => return Err((INVALID_PARAMS, format!("Unknown tool: {other}"))),
+            other => {
+                return Err(RpcFailure::new(
+                    INVALID_PARAMS,
+                    format!("Unknown tool: {other}"),
+                ));
+            }
         };
         Ok(match outcome {
             Ok(structured) => json!({
-                "resultType": "complete",
                 "content": [{ "type": "text", "text": structured.to_string() }],
                 "structuredContent": structured,
                 "isError": false,
             }),
             Err(ToolError(message)) => json!({
-                "resultType": "complete",
                 "content": [{ "type": "text", "text": message }],
                 "isError": true,
             }),
         })
+    }
+
+    fn read_resource(&mut self, params: &Value) -> std::result::Result<Value, RpcFailure> {
+        let Some(uri) = params.get("uri").and_then(Value::as_str) else {
+            return Err(RpcFailure::new(
+                INVALID_PARAMS,
+                "resources/read needs a string `uri`",
+            ));
+        };
+        let not_found = || RpcFailure::resource_not_found(uri);
+        let internal = |ToolError(message)| RpcFailure::new(INTERNAL_ERROR, message);
+        let path = uri.strip_prefix("kura://").ok_or_else(not_found)?;
+        let body = match path.split_once('/') {
+            None if path == "status" => self.index_status().map_err(internal)?,
+            None if path == "recent" => self.recent_items(None).map_err(internal)?,
+            Some(("recent", kind)) if KINDS[1..].contains(&kind) => {
+                self.recent_items(Some(kind)).map_err(internal)?
+            }
+            Some(("item", raw)) if !raw.is_empty() && raw.bytes().all(|b| b.is_ascii_digit()) => {
+                let id: i64 = raw.parse().map_err(|_| not_found())?;
+                self.item_context(id, CONTEXT_DEFAULT)
+                    .map_err(internal)?
+                    .ok_or_else(not_found)?
+            }
+            _ => return Err(not_found()),
+        };
+        Ok(json!({
+            "contents": [{ "uri": uri, "mimeType": JSON_MIME, "text": body.to_string() }]
+        }))
+    }
+
+    fn recent_items(&mut self, kind: Option<&str>) -> ToolResult {
+        let mut q = ParsedQuery::default();
+        apply_kind(&mut q, kind)?;
+        self.run_query(&q, RESOURCE_LIMIT)
+    }
+
+    fn index_status(&mut self) -> ToolResult {
+        let db_bytes: u64 = ["", "-wal"]
+            .iter()
+            .filter_map(|suffix| {
+                let mut side = self.db_path.as_os_str().to_owned();
+                side.push(suffix);
+                std::fs::metadata(PathBuf::from(side)).ok().map(|m| m.len())
+            })
+            .sum();
+        let conn = self.connection()?;
+        let fail = |e: rusqlite::Error| ToolError(format!("Couldn't read the index: {e}"));
+        let schema_version: i64 = conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .map_err(fail)?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT kind, COUNT(*), MAX(mtime) FROM files WHERE hidden = 0 GROUP BY kind ORDER BY kind",
+            )
+            .map_err(fail)?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, Option<i64>>(2)?,
+                ))
+            })
+            .map_err(fail)?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(fail)?;
+        let mut by_kind = serde_json::Map::new();
+        for k in &KINDS[1..] {
+            by_kind.insert((*k).to_string(), json!(0));
+        }
+        let mut file_kinds = serde_json::Map::new();
+        let mut total: i64 = 0;
+        let mut latest: Option<i64> = None;
+        for (kind, count, newest) in rows {
+            total += count;
+            latest = latest.max(newest);
+            let bucket = if SOURCE_KINDS.contains(&kind.as_str()) {
+                kind.as_str()
+            } else {
+                file_kinds.insert(redact_secrets(&kind).into_owned(), json!(count));
+                "file"
+            };
+            let slot = by_kind.entry(bucket).or_insert(json!(0));
+            *slot = json!(slot.as_i64().unwrap_or(0) + count);
+        }
+        Ok(json!({
+            "schema_version": schema_version,
+            "total_items": total,
+            "by_kind": by_kind,
+            "file_kinds": file_kinds,
+            "latest_timestamp": latest,
+            "latest_time": latest.and_then(iso_time),
+            "db_bytes": db_bytes,
+        }))
+    }
+
+    fn item_context(
+        &mut self,
+        id: i64,
+        max_chars: usize,
+    ) -> std::result::Result<Option<Value>, ToolError> {
+        let conn = self.connection()?;
+        conn.query_row(
+            &format!("{CONTEXT_SELECT} WHERE id = ?1"),
+            params![id],
+            ContextRow::read,
+        )
+        .optional()
+        .map_err(|e| ToolError(format!("Couldn't read the index: {e}")))
+        .map(|row| row.map(|r| r.into_context(max_chars)))
     }
 
     fn run_query(&mut self, q: &ParsedQuery, limit: usize) -> ToolResult {
@@ -354,30 +643,26 @@ impl Server {
         let by_path = arg_str(args, "path")?
             .map(str::trim)
             .filter(|p| !p.is_empty());
-        let conn = self.connection()?;
-        let select = "SELECT id, path, name, ext, kind, size, mtime, origin_label, origin_url, body, source, meta, open_count, last_open FROM files";
-        let row = match (by_id, by_path) {
-            (Some(id), _) => conn
-                .query_row(
-                    &format!("{select} WHERE id = ?1"),
-                    params![id],
-                    ContextRow::read,
-                )
-                .optional(),
-            (None, Some(path)) => conn
-                .query_row(
-                    &format!("{select} WHERE path = ?1"),
+        let found = match (by_id, by_path) {
+            (Some(id), _) => self.item_context(id, max_chars)?,
+            (None, Some(path)) => {
+                let conn = self.connection()?;
+                conn.query_row(
+                    &format!("{CONTEXT_SELECT} WHERE path = ?1"),
                     params![expand_home(path)],
                     ContextRow::read,
                 )
-                .optional(),
+                .optional()
+                .map_err(|e| ToolError(format!("Couldn't read the index: {e}")))?
+                .map(|row| row.into_context(max_chars))
+            }
             (None, None) => return Err(ToolError("Give an `id` or a `path`".into())),
-        }
-        .map_err(|e| ToolError(format!("Couldn't read the index: {e}")))?
-        .ok_or_else(|| ToolError("Nothing in the index has that id or path".into()))?;
-        Ok(row.into_context(max_chars))
+        };
+        found.ok_or_else(|| ToolError("Nothing in the index has that id or path".into()))
     }
 }
+
+const CONTEXT_SELECT: &str = "SELECT id, path, name, ext, kind, size, mtime, origin_label, origin_url, body, source, meta, open_count, last_open FROM files";
 
 struct ContextRow {
     id: i64,
@@ -476,9 +761,7 @@ impl ContextRow {
 
 fn open_read_only(path: &Path) -> std::result::Result<Connection, ToolError> {
     if !path.is_file() {
-        return Err(ToolError(
-            "No kura index yet. Run `kura index` to build it, then try again.".into(),
-        ));
+        return Err(ToolError(NO_INDEX.into()));
     }
     let conn = Connection::open_with_flags(
         path,
@@ -557,6 +840,85 @@ mod tests {
         reply["result"].clone()
     }
 
+    fn read(server: &mut Server, uri: Value) -> Value {
+        call(server, 8, "resources/read", json!({ "uri": uri }))
+    }
+
+    fn read_json(server: &mut Server, uri: &str) -> Value {
+        let reply = read(server, json!(uri));
+        let contents = reply["result"]["contents"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{reply}"));
+        assert_eq!(contents.len(), 1);
+        assert_eq!(contents[0]["uri"], uri);
+        assert_eq!(contents[0]["mimeType"], JSON_MIME);
+        serde_json::from_str(contents[0]["text"].as_str().unwrap()).unwrap()
+    }
+
+    fn json_type(v: &Value) -> &'static str {
+        match v {
+            Value::Null => "null",
+            Value::Bool(_) => "boolean",
+            Value::Number(n) if n.is_i64() || n.is_u64() => "integer",
+            Value::Number(_) => "number",
+            Value::String(_) => "string",
+            Value::Array(_) => "array",
+            Value::Object(_) => "object",
+        }
+    }
+
+    fn conforms(schema: &Value, v: &Value, at: &str) {
+        let allowed: Vec<&str> = match &schema["type"] {
+            Value::String(t) => vec![t.as_str()],
+            Value::Array(ts) => ts.iter().map(|t| t.as_str().unwrap()).collect(),
+            other => panic!("{at}: schema without a type: {other}"),
+        };
+        let actual = json_type(v);
+        let ok = allowed
+            .iter()
+            .any(|t| *t == actual || (*t == "number" && actual == "integer"));
+        assert!(ok, "{at}: {actual} not in {allowed:?} ({v})");
+        if let Some(choices) = schema["enum"].as_array() {
+            assert!(choices.contains(v), "{at}: {v} not in enum");
+        }
+        if let (Some(min), Some(n)) = (schema["minimum"].as_f64(), v.as_f64()) {
+            assert!(n >= min, "{at}: {n} < {min}");
+        }
+        if let (Some(props), Some(obj)) = (schema["properties"].as_object(), v.as_object()) {
+            for key in schema["required"].as_array().unwrap() {
+                assert!(
+                    obj.contains_key(key.as_str().unwrap()),
+                    "{at}: missing {key}"
+                );
+            }
+            if schema["additionalProperties"] == false {
+                for key in obj.keys() {
+                    assert!(props.contains_key(key), "{at}: undeclared {key}");
+                }
+            }
+            for (key, value) in obj {
+                if let Some(sub) = props.get(key) {
+                    conforms(sub, value, &format!("{at}.{key}"));
+                }
+            }
+        }
+        if let (Some(items), Some(arr)) = (schema.get("items"), v.as_array()) {
+            for (i, item) in arr.iter().enumerate() {
+                conforms(items, item, &format!("{at}[{i}]"));
+            }
+        }
+    }
+
+    fn output_schema(name: &str) -> Value {
+        tool_specs()
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == name)
+            .unwrap()["outputSchema"]
+            .clone()
+    }
+
     fn seeded(tag: &str) -> (Scratch, Server) {
         let dir = Scratch::new(tag);
         let db = dir.0.join("share/kura/index.db");
@@ -633,6 +995,16 @@ mod tests {
         assert_eq!(init["result"]["protocolVersion"], "2025-06-18");
         assert_eq!(init["result"]["serverInfo"]["name"], "kura");
         assert!(init["result"]["capabilities"]["tools"].is_object());
+        assert_eq!(
+            init["result"]["capabilities"]["resources"],
+            json!({ "subscribe": false, "listChanged": false })
+        );
+        assert!(
+            init["result"]["instructions"]
+                .as_str()
+                .unwrap()
+                .contains("kura://item/{id}")
+        );
 
         let odd = call(
             &mut server,
@@ -656,6 +1028,8 @@ mod tests {
         for t in tools["result"]["tools"].as_array().unwrap() {
             assert_eq!(t["inputSchema"]["type"], "object");
             assert_eq!(t["annotations"]["readOnlyHint"], true);
+            assert_eq!(t["outputSchema"]["type"], "object", "{t}");
+            assert_eq!(t["outputSchema"]["additionalProperties"], false);
         }
 
         let pong = call(&mut server, 4, "ping", Value::Null);
@@ -673,7 +1047,7 @@ mod tests {
         assert_eq!(no_version["error"]["code"], INVALID_REQUEST);
         assert_eq!(no_version["id"], 1);
 
-        let missing = call(&mut server, 5, "resources/list", json!({}));
+        let missing = call(&mut server, 5, "prompts/list", json!({}));
         assert_eq!(missing["error"]["code"], METHOD_NOT_FOUND);
 
         let unknown = call(&mut server, 6, "tools/call", json!({ "name": "rm_rf" }));
@@ -714,6 +1088,7 @@ mod tests {
         let (_dir, mut server) = seeded("search");
         let all = tool(&mut server, "kura_search", json!({ "query": "budget" }));
         assert_eq!(all["isError"], false);
+        assert!(all.get("resultType").is_none(), "{all}");
         let results = all["structuredContent"]["results"].as_array().unwrap();
         assert_eq!(results.len(), 4, "{all}");
         let text = all["content"][0]["text"].as_str().unwrap();
@@ -801,6 +1176,200 @@ mod tests {
 
         let missing = tool(&mut server, "kura_get_context", json!({ "id": 99_999 }));
         assert_eq!(missing["isError"], true);
+        assert!(missing.get("resultType").is_none(), "{missing}");
+        assert!(missing.get("structuredContent").is_none());
+    }
+
+    #[test]
+    fn structured_content_matches_the_declared_output_schemas() {
+        let (_dir, mut server) = seeded("schema");
+        let search_schema = output_schema("kura_search");
+        let recent_schema = output_schema("kura_recent");
+        let context_schema = output_schema("kura_get_context");
+        for args in [
+            json!({ "query": "budget" }),
+            json!({ "query": "budget", "kind": "meeting" }),
+            json!({ "query": "nothing-matches-this" }),
+        ] {
+            let out = tool(&mut server, "kura_search", args);
+            conforms(&search_schema, &out["structuredContent"], "kura_search");
+        }
+        let recent = tool(&mut server, "kura_recent", json!({}));
+        assert_eq!(recent["structuredContent"]["count"], 4);
+        conforms(&recent_schema, &recent["structuredContent"], "kura_recent");
+        for item in recent["structuredContent"]["results"].as_array().unwrap() {
+            let ctx = tool(&mut server, "kura_get_context", json!({ "id": item["id"] }));
+            assert_eq!(ctx["isError"], false, "{ctx}");
+            conforms(
+                &context_schema,
+                &ctx["structuredContent"],
+                "kura_get_context",
+            );
+        }
+        let resource = read_json(&mut server, "kura://recent");
+        conforms(&recent_schema, &resource, "kura://recent");
+    }
+
+    #[test]
+    fn resources_list_templates_and_read_are_redacted_and_bounded() {
+        let (_dir, mut server) = seeded("resources");
+        let list = call(&mut server, 1, "resources/list", json!({}));
+        let uris: Vec<&str> = list["result"]["resources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["uri"].as_str().unwrap())
+            .collect();
+        assert_eq!(uris, ["kura://status", "kura://recent"]);
+        for r in list["result"]["resources"].as_array().unwrap() {
+            assert_eq!(r["mimeType"], JSON_MIME);
+            assert!(r["name"].is_string());
+        }
+        let templates = call(&mut server, 2, "resources/templates/list", Value::Null);
+        let shapes: Vec<&str> = templates["result"]["resourceTemplates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["uriTemplate"].as_str().unwrap())
+            .collect();
+        assert_eq!(shapes, ["kura://item/{id}", "kura://recent/{kind}"]);
+
+        let status = read_json(&mut server, "kura://status");
+        assert_eq!(status["schema_version"], SCHEMA_VERSION);
+        assert_eq!(status["total_items"], 4);
+        assert_eq!(
+            status["by_kind"],
+            json!({ "file": 1, "screenshot": 1, "meeting": 1, "dictation": 1, "note": 0 })
+        );
+        assert_eq!(status["file_kinds"], json!({ "document": 1 }));
+        assert!(status["latest_timestamp"].as_i64().unwrap() >= now_secs() - 120);
+        assert!(status["latest_time"].is_string());
+        assert!(status["db_bytes"].as_u64().unwrap() > 0);
+
+        let raw = read(&mut server, json!("kura://recent"));
+        let text = raw["result"]["contents"][0]["text"].as_str().unwrap();
+        assert!(!text.contains("ghp_0123456789"), "{text}");
+        let recent = read_json(&mut server, "kura://recent");
+        assert_eq!(recent["count"], 4);
+        for item in recent["results"].as_array().unwrap() {
+            assert!(item["snippet"].as_str().unwrap().chars().count() <= SNIPPET_MAX + 1);
+        }
+
+        let shots = read_json(&mut server, "kura://recent/screenshot");
+        assert_eq!(shots["count"], 1);
+        assert_eq!(shots["results"][0]["kind"], "screenshot");
+        let files = read_json(&mut server, "kura://recent/file");
+        assert_eq!(files["results"][0]["kind"], "document");
+        assert_eq!(files["count"], 1);
+        let notes = read_json(&mut server, "kura://recent/note");
+        assert_eq!(notes["count"], 0);
+
+        let meeting_id = tool(
+            &mut server,
+            "kura_get_context",
+            json!({ "path": "voxtype-meeting:m1" }),
+        )["structuredContent"]["id"]
+            .as_i64()
+            .unwrap();
+        let uri = format!("kura://item/{meeting_id}");
+        let raw = read(&mut server, json!(uri));
+        let text = raw["result"]["contents"][0]["text"].as_str().unwrap();
+        assert!(!text.contains("ghp_0123456789"), "{text}");
+        let item = read_json(&mut server, &uri);
+        assert_eq!(item["kind"], "meeting");
+        assert_eq!(item["excerpt_from"], "transcript");
+        let excerpt = item["excerpt"].as_str().unwrap();
+        assert!(excerpt.contains("[redacted]"), "{excerpt}");
+        assert!(excerpt.chars().count() <= CONTEXT_DEFAULT + 1);
+        conforms(&output_schema("kura_get_context"), &item, "kura://item");
+    }
+
+    #[test]
+    fn resource_read_errors_use_mcp_codes() {
+        let (_dir, mut server) = seeded("resource-errors");
+        for bad in [
+            "kura://nope",
+            "kura://item/99999",
+            "kura://item/abc",
+            "kura://item/-1",
+            "kura://item/",
+            "kura://item/1/2",
+            "kura://recent/secrets",
+            "kura://recent/all",
+            "kura://status/extra",
+            "file:///etc/passwd",
+            "",
+        ] {
+            let reply = read(&mut server, json!(bad));
+            assert_eq!(reply["error"]["code"], RESOURCE_NOT_FOUND, "{bad}: {reply}");
+            assert_eq!(reply["error"]["data"]["uri"], bad);
+        }
+        for params in [json!({}), json!({ "uri": 5 }), Value::Null] {
+            let reply = call(&mut server, 9, "resources/read", params);
+            assert_eq!(reply["error"]["code"], INVALID_PARAMS, "{reply}");
+        }
+
+        let dir = Scratch::new("resource-missing");
+        let mut empty = Server::new(&dir.0.join("index.db"));
+        let reply = read(&mut empty, json!("kura://status"));
+        assert_eq!(reply["error"]["code"], INTERNAL_ERROR);
+        assert!(
+            reply["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("kura index")
+        );
+    }
+
+    #[test]
+    fn a_replaced_or_late_index_is_reopened() {
+        let dir = Scratch::new("reopen");
+        let db = dir.0.join("index.db");
+        let mut server = Server::new(&db);
+        assert_eq!(tool(&mut server, "kura_recent", json!({}))["isError"], true);
+
+        let write = |path: &Path, name: &str| {
+            let conn = open_db(path).unwrap();
+            upsert_entry(
+                &conn,
+                &Entry {
+                    path: &format!("voxtype-dictation:{name}"),
+                    name,
+                    kind: "dictation",
+                    source: "dictation",
+                    mtime: now_secs(),
+                    origin_label: "",
+                    body: name,
+                    fingerprint: "",
+                    meta: "",
+                    path_tokens: "",
+                },
+            )
+            .unwrap();
+        };
+        write(&db, "alpha");
+        let titles = |server: &mut Server| -> Vec<String> {
+            let out = tool(server, "kura_recent", json!({}));
+            out["structuredContent"]["results"]
+                .as_array()
+                .unwrap_or_else(|| panic!("{out}"))
+                .iter()
+                .map(|r| r["title"].as_str().unwrap().to_string())
+                .collect()
+        };
+        assert_eq!(titles(&mut server), ["alpha"]);
+
+        let next = dir.0.join("next.db");
+        write(&next, "bravo");
+        std::fs::rename(&next, &db).unwrap();
+        assert_eq!(titles(&mut server), ["bravo"]);
+        let status = read_json(&mut server, "kura://status");
+        assert_eq!(status["total_items"], 1);
+
+        std::fs::remove_file(&db).unwrap();
+        assert_eq!(tool(&mut server, "kura_recent", json!({}))["isError"], true);
+        write(&db, "charlie");
+        assert_eq!(titles(&mut server), ["charlie"]);
     }
 
     #[test]

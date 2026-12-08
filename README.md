@@ -35,11 +35,17 @@ All stored text passes through `src/redact.rs`. A source whose file has not chan
 
 ## MCP
 
-`kura mcp` speaks JSON-RPC 2.0 MCP over stdio (`initialize`, `ping`, `tools/list`, `tools/call`). It opens the index read-only, never creates or migrates it, and logs only to stderr. Tools:
+`kura mcp` speaks JSON-RPC 2.0 MCP `2025-11-25` over stdio (`initialize`, `ping`, `tools/list`, `tools/call`, `resources/list`, `resources/templates/list`, `resources/read`). It opens the index read-only, never creates or migrates it, reopens it when `kura index` creates or replaces the file, and logs only to stderr. Every tool declares an `outputSchema` for its `structuredContent`. Tools:
 
 - `kura_search`: `query`, optional `kind` (`all`, `file`, `screenshot`, `meeting`, `dictation`, `note`), `limit` (1–50, default 10), `path_prefix` and `since_days`.
 - `kura_recent`: optional `kind` and `limit` (1–50, default 15), ranked by frecency.
 - `kura_get_context`: `id` or `path` from a result, and `max_chars` (up to 8192, default 2000). Returns metadata and a redacted excerpt.
+
+Resources (all `application/json`, redacted and bounded like the tools; an unknown uri or missing item is error `-32002`):
+
+- `kura://status`: schema version, item counts by kind, newest item time and database size.
+- `kura://recent` and `kura://recent/{kind}`: the 15 most recent items, optionally of one kind.
+- `kura://item/{id}`: one item's context, as `kura_get_context` with the default 2000 characters.
 
 ```json
 { "mcpServers": { "kura": { "command": "kura", "args": ["mcp"] } } }
