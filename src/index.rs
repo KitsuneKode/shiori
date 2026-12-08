@@ -45,6 +45,7 @@ pub struct Hit {
     pub thumb: Option<String>,
     pub snippet: String,
     pub score: f64,
+    pub source: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -67,7 +68,7 @@ pub fn home_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("/tmp"))
 }
 
-pub const SCHEMA_VERSION: i64 = 2;
+pub const SCHEMA_VERSION: i64 = 3;
 const HASH_HEAD: usize = 64 * 1024;
 
 const SCHEMA: &str = "
@@ -87,7 +88,14 @@ const SCHEMA: &str = "
         ocr_done INTEGER NOT NULL DEFAULT 0,
         open_count INTEGER NOT NULL DEFAULT 0,
         last_open INTEGER NOT NULL DEFAULT 0,
-        path_tokens TEXT NOT NULL DEFAULT ''
+        path_tokens TEXT NOT NULL DEFAULT '',
+        source TEXT NOT NULL DEFAULT 'file',
+        fingerprint TEXT NOT NULL DEFAULT '',
+        meta TEXT NOT NULL DEFAULT ''
+    );
+    CREATE TABLE IF NOT EXISTS source_state (
+        source TEXT PRIMARY KEY,
+        fingerprint TEXT NOT NULL
     );
     CREATE INDEX IF NOT EXISTS idx_files_kind_mtime ON files(kind, mtime DESC);
     CREATE INDEX IF NOT EXISTS idx_files_size ON files(size);
@@ -152,7 +160,7 @@ fn secure_storage(path: &Path) {
     secure_db_files(path);
 }
 
-fn secure_db_files(path: &Path) {
+pub fn secure_db_files(path: &Path) {
     set_mode(path, 0o600);
     for suffix in ["-wal", "-shm", "-journal"] {
         let mut side = path.as_os_str().to_owned();
@@ -185,7 +193,13 @@ fn migrate(conn: &mut Connection) -> Result<()> {
         )?;
         rebuild = true;
     }
-    if version < SCHEMA_VERSION {
+    for (column, ddl) in V3_COLUMNS {
+        if !has_column(&tx, "files", column)? {
+            tx.execute_batch(ddl)?;
+        }
+    }
+    tx.execute_batch("CREATE INDEX IF NOT EXISTS idx_files_source ON files(source);")?;
+    if version < 2 {
         redact_stored_bodies(&tx)?;
         rebuild = true;
     }
@@ -201,6 +215,21 @@ fn migrate(conn: &mut Connection) -> Result<()> {
     }
     tx.commit()
 }
+
+const V3_COLUMNS: [(&str, &str); 3] = [
+    (
+        "source",
+        "ALTER TABLE files ADD COLUMN source TEXT NOT NULL DEFAULT 'file';",
+    ),
+    (
+        "fingerprint",
+        "ALTER TABLE files ADD COLUMN fingerprint TEXT NOT NULL DEFAULT '';",
+    ),
+    (
+        "meta",
+        "ALTER TABLE files ADD COLUMN meta TEXT NOT NULL DEFAULT '';",
+    ),
+];
 
 fn redact_stored_bodies(conn: &Connection) -> Result<()> {
     let rows: Vec<(i64, String)> = conn
@@ -224,6 +253,13 @@ pub fn open_db(path: &Path) -> Result<Connection> {
     migrate(&mut conn)?;
     secure_db_files(path);
     Ok(conn)
+}
+
+pub fn is_image_ext(ext: &str) -> bool {
+    matches!(
+        ext,
+        "png" | "jpg" | "jpeg" | "webp" | "avif" | "gif" | "svg" | "heic"
+    )
 }
 
 pub fn classify_kind(path: &Path, ext: &str) -> &'static str {
@@ -287,7 +323,7 @@ fn extract_text(path: &Path, kind: &str, allow_ocr: bool) -> (String, bool) {
     }
 }
 
-fn path_tokens(path: &Path) -> String {
+pub fn path_tokens(path: &Path) -> String {
     path.to_string_lossy().replace(['/', '_', '-', '.'], " ")
 }
 
@@ -362,6 +398,7 @@ pub fn index_roots(
     include_hidden: bool,
     with_ocr: bool,
     home: &Path,
+    shot_dirs: &[PathBuf],
 ) -> Result<IndexStats> {
     let browser_origins = load_browser_origins(home);
     let mut stats = IndexStats::default();
@@ -387,6 +424,9 @@ pub fn index_roots(
             }
             let path = entry.path();
             let name = entry.file_name().to_string_lossy().to_string();
+            if name.ends_with(OCR_SIDECAR_SUFFIX) {
+                continue;
+            }
             let hidden = path
                 .components()
                 .any(|c| c.as_os_str().to_string_lossy().starts_with('.'));
@@ -402,18 +442,33 @@ pub fn index_roots(
                 .map(|d| d.as_secs() as i64)
                 .unwrap_or(0);
             let path_str = path.to_string_lossy().to_string();
+            let ext = path
+                .extension()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let sidecar = is_image_ext(&ext).then(|| ocr_sidecar(path)).flatten();
+            let fingerprint = sidecar
+                .as_ref()
+                .map(|(_, fp)| fp.clone())
+                .unwrap_or_default();
 
-            let existing: Option<(i64, i64, i64, String)> = tx
+            let existing: Option<(i64, i64, i64, String, String, String)> = tx
                 .query_row(
-                    "SELECT mtime, size, ocr_done, content_hash FROM files WHERE path = ?1",
+                    "SELECT mtime, size, ocr_done, content_hash, source, fingerprint FROM files WHERE path = ?1",
                     params![path_str],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
                 )
                 .ok();
-            if let Some((old_m, old_s, old_ocr, old_hash)) = existing
+            if existing.as_ref().is_some_and(|e| e.4 != FILE_SOURCE) {
+                stats.skipped += 1;
+                continue;
+            }
+            if let Some((old_m, old_s, old_ocr, old_hash, _, old_fp)) = existing
                 && old_m == mtime
                 && old_s == size
-                && (!with_ocr || old_ocr == 1)
+                && old_fp == fingerprint
+                && (!with_ocr || old_ocr == 1 || sidecar.is_some())
             {
                 if old_hash.is_empty()
                     && let Some(h) = head_hash(path)
@@ -428,25 +483,26 @@ pub fn index_roots(
                 continue;
             }
 
-            let ext = path
-                .extension()
-                .and_then(|s| s.to_str())
-                .unwrap_or("")
-                .to_ascii_lowercase();
-            let kind = classify_kind(path, &ext);
+            let kind = match classify_kind(path, &ext) {
+                "image" if shot_dirs.iter().any(|d| path.starts_with(d)) => "screenshot",
+                other => other,
+            };
             let (origin_url, origin_label) = origin_from_xattr(path)
                 .or_else(|| browser_origins.get(path).cloned())
                 .or_else(|| origin_from_path_hint(path))
                 .unwrap_or_default();
-            let (body, ocr_done) = extract_text(path, kind, with_ocr);
+            let (body, ocr_done) = match sidecar.as_ref().and_then(|(p, _)| read_ocr_sidecar(p)) {
+                Some(text) => (redact_secrets(&text).into_owned(), true),
+                None => extract_text(path, kind, with_ocr),
+            };
             let hash = head_hash(path).unwrap_or_default();
             if !hash.is_empty() {
                 stats.hashed += 1;
             }
 
             tx.execute(
-                "INSERT INTO files (path, name, ext, kind, size, mtime, hidden, origin_url, origin_label, body, ocr_done, content_hash, path_tokens)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+                "INSERT INTO files (path, name, ext, kind, size, mtime, hidden, origin_url, origin_label, body, ocr_done, content_hash, path_tokens, fingerprint)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
                  ON CONFLICT(path) DO UPDATE SET
                    name=excluded.name, ext=excluded.ext, kind=excluded.kind,
                    size=excluded.size, mtime=excluded.mtime, hidden=excluded.hidden,
@@ -454,7 +510,9 @@ pub fn index_roots(
                    body=CASE WHEN excluded.body != '' THEN excluded.body ELSE files.body END,
                    ocr_done=CASE WHEN excluded.ocr_done = 1 THEN 1 ELSE files.ocr_done END,
                    content_hash=excluded.content_hash,
-                   path_tokens=excluded.path_tokens",
+                   path_tokens=excluded.path_tokens,
+                   fingerprint=excluded.fingerprint
+                 WHERE files.source = 'file'",
                 params![
                     path_str,
                     name,
@@ -469,6 +527,7 @@ pub fn index_roots(
                     i32::from(ocr_done),
                     hash,
                     path_tokens(path),
+                    fingerprint,
                 ],
             )?;
             stats.indexed += 1;
@@ -594,7 +653,7 @@ fn find_match_info(name: &str, snippet: &str, terms: &[String]) -> MatchInfo {
     }
 }
 
-fn now_secs() -> i64 {
+pub fn now_secs() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
@@ -629,6 +688,7 @@ struct Row {
     mtime: i64,
     origin_label: String,
     origin_url: String,
+    source: String,
     snippet: String,
 }
 
@@ -644,17 +704,26 @@ impl Row {
             mtime: r.get(6)?,
             origin_label: r.get(7)?,
             origin_url: r.get(8)?,
-            snippet: r.get(9)?,
+            source: r.get(9)?,
+            snippet: r.get(10)?,
         })
     }
 
     fn into_hit(self, terms: &[String], score: f64) -> Hit {
-        let thumb = cached_thumb(Path::new(&self.path));
+        let on_disk = self.source == FILE_SOURCE || self.source == REAPER_NOTES_SOURCE;
+        let thumb = on_disk
+            .then(|| cached_thumb(Path::new(&self.path)))
+            .flatten();
         let origin = build_origin(&self.origin_label, &self.origin_url);
         let match_info = find_match_info(&self.name, &self.snippet, terms);
+        let mime = if on_disk {
+            mime_for_ext(&self.ext)
+        } else {
+            "text/plain"
+        };
         Hit {
             id: self.id,
-            mime: mime_for_ext(&self.ext).to_string(),
+            mime: mime.to_string(),
             path: self.path,
             name: self.name,
             kind: self.kind,
@@ -666,12 +735,13 @@ impl Row {
             thumb,
             snippet: self.snippet,
             score,
+            source: self.source,
         }
     }
 }
 
 const COLUMNS: &str =
-    "f.id, f.path, f.name, f.ext, f.kind, f.size, f.mtime, f.origin_label, f.origin_url";
+    "f.id, f.path, f.name, f.ext, f.kind, f.size, f.mtime, f.origin_label, f.origin_url, f.source";
 
 pub fn search(conn: &Connection, q: &ParsedQuery, limit: usize) -> Result<Vec<Hit>> {
     let mut clauses: Vec<String> = Vec::new();
@@ -690,6 +760,22 @@ pub fn search(conn: &Connection, q: &ParsedQuery, limit: usize) -> Result<Vec<Hi
             })
             .collect();
         clauses.push(format!("f.kind IN ({})", ph.join(",")));
+    }
+    if !q.exclude_kinds.is_empty() {
+        let ph: Vec<String> = q
+            .exclude_kinds
+            .iter()
+            .map(|k| {
+                values.push(k.clone().into());
+                format!("?{}", values.len())
+            })
+            .collect();
+        clauses.push(format!("f.kind NOT IN ({})", ph.join(",")));
+    }
+    if let Some(ref prefix) = q.path_prefix {
+        values.push(prefix.clone().into());
+        let p = values.len();
+        clauses.push(format!("substr(f.path, 1, length(?{p})) = ?{p}"));
     }
     if let Some(ref origin) = q.origin {
         values.push(format!("%{}%", origin.to_ascii_lowercase()).into());
@@ -742,7 +828,7 @@ pub fn search(conn: &Connection, q: &ParsedQuery, limit: usize) -> Result<Vec<Hi
         let mut hits = stmt
             .query_map(rusqlite::params_from_iter(values.iter()), |r| {
                 let row = Row::read(r)?;
-                let opens: i64 = r.get(10)?;
+                let opens: i64 = r.get(11)?;
                 Ok((row, opens))
             })?
             .map(|res| {
@@ -777,8 +863,8 @@ pub fn search(conn: &Connection, q: &ParsedQuery, limit: usize) -> Result<Vec<Hi
     let mut hits = stmt
         .query_map(rusqlite::params_from_iter(values.iter()), |r| {
             let row = Row::read(r)?;
-            let bm25: f64 = r.get(10)?;
-            let opens: i64 = r.get(11)?;
+            let bm25: f64 = r.get(11)?;
+            let opens: i64 = r.get(12)?;
             Ok((row, bm25, opens))
         })?
         .map(|res| {
@@ -811,6 +897,157 @@ pub fn search(conn: &Connection, q: &ParsedQuery, limit: usize) -> Result<Vec<Hi
 
     hits.sort_by(|a, b| b.score.total_cmp(&a.score));
     Ok(hits)
+}
+
+pub const FILE_SOURCE: &str = "file";
+pub const REAPER_NOTES_SOURCE: &str = "reaper-notes";
+pub const OCR_SIDECAR_SUFFIX: &str = ".ocr.json";
+
+pub struct Entry<'a> {
+    pub path: &'a str,
+    pub name: &'a str,
+    pub kind: &'a str,
+    pub source: &'a str,
+    pub mtime: i64,
+    pub origin_label: &'a str,
+    pub body: &'a str,
+    pub fingerprint: &'a str,
+    pub meta: &'a str,
+    pub path_tokens: &'a str,
+}
+
+pub fn upsert_entry(conn: &Connection, e: &Entry<'_>) -> Result<()> {
+    let body = redact_secrets(e.body);
+    let name = redact_secrets(e.name);
+    conn.execute(
+        "INSERT INTO files (path, name, ext, kind, size, mtime, hidden, origin_label, body, path_tokens, source, fingerprint, meta)
+         VALUES (?1, ?2, '', ?3, ?4, ?5, 0, ?6, ?7, ?8, ?9, ?10, ?11)
+         ON CONFLICT(path) DO UPDATE SET
+           name=excluded.name, kind=excluded.kind, size=excluded.size, mtime=excluded.mtime,
+           origin_label=excluded.origin_label, body=excluded.body, path_tokens=excluded.path_tokens,
+           source=excluded.source, fingerprint=excluded.fingerprint, meta=excluded.meta",
+        params![
+            e.path,
+            name,
+            e.kind,
+            body.len() as i64,
+            e.mtime,
+            e.origin_label,
+            body,
+            e.path_tokens,
+            e.source,
+            e.fingerprint,
+            e.meta,
+        ],
+    )?;
+    Ok(())
+}
+
+pub fn stored_fingerprint(conn: &Connection, path: &str) -> Option<String> {
+    conn.query_row(
+        "SELECT fingerprint FROM files WHERE path = ?1",
+        params![path],
+        |r| r.get(0),
+    )
+    .ok()
+}
+
+pub fn prune_source(
+    conn: &Connection,
+    source: &str,
+    keep: &std::collections::HashSet<String>,
+) -> Result<usize> {
+    let gone: Vec<i64> = conn
+        .prepare("SELECT id, path FROM files WHERE source = ?1")?
+        .query_map(params![source], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+        })?
+        .collect::<Result<Vec<_>>>()?
+        .into_iter()
+        .filter(|(_, p)| !keep.contains(p))
+        .map(|(id, _)| id)
+        .collect();
+    let mut del = conn.prepare("DELETE FROM files WHERE id = ?1")?;
+    for id in &gone {
+        del.execute(params![id])?;
+    }
+    Ok(gone.len())
+}
+
+pub fn source_state(conn: &Connection, source: &str) -> Option<String> {
+    conn.query_row(
+        "SELECT fingerprint FROM source_state WHERE source = ?1",
+        params![source],
+        |r| r.get(0),
+    )
+    .ok()
+}
+
+pub fn set_source_state(conn: &Connection, source: &str, fingerprint: &str) -> Result<()> {
+    conn.execute(
+        "INSERT INTO source_state (source, fingerprint) VALUES (?1, ?2)
+         ON CONFLICT(source) DO UPDATE SET fingerprint = excluded.fingerprint",
+        params![source, fingerprint],
+    )?;
+    Ok(())
+}
+
+pub fn file_fingerprint(path: &Path) -> Option<String> {
+    let meta = fs::metadata(path).ok()?;
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    Some(format!("{mtime}:{}", meta.len()))
+}
+
+pub fn ocr_sidecar(image: &Path) -> Option<(PathBuf, String)> {
+    let mut beside = image.as_os_str().to_owned();
+    beside.push(OCR_SIDECAR_SUFFIX);
+    let candidates = [
+        PathBuf::from(beside),
+        image.with_extension(OCR_SIDECAR_SUFFIX.trim_start_matches('.')),
+    ];
+    candidates
+        .into_iter()
+        .find(|p| p.is_file())
+        .and_then(|p| file_fingerprint(&p).map(|fp| (p, format!("ocr:{fp}"))))
+}
+
+const SIDECAR_MAX_BYTES: u64 = 4 * 1024 * 1024;
+const SIDECAR_MAX_CHARS: usize = 16_000;
+
+pub fn read_ocr_sidecar(path: &Path) -> Option<String> {
+    let mut raw = String::new();
+    File::open(path)
+        .ok()?
+        .take(SIDECAR_MAX_BYTES)
+        .read_to_string(&mut raw)
+        .ok()?;
+    let doc: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    if crate::sources::is_private(&doc) {
+        return None;
+    }
+    let text = doc
+        .get("text")
+        .and_then(|t| t.as_str())
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            let words: Vec<&str> = doc
+                .get("words")?
+                .as_array()?
+                .iter()
+                .filter_map(|w| w.get("text").and_then(|t| t.as_str()))
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+                .collect();
+            (!words.is_empty()).then(|| words.join(" "))
+        })?;
+    Some(text.chars().take(SIDECAR_MAX_CHARS).collect())
 }
 
 pub fn find_duplicates_for(conn: &Connection, target_path: &str) -> Result<Vec<String>> {
@@ -998,8 +1235,15 @@ mod tests {
         dir.write("Downloads/invoice-copy.txt", b"March invoice total 500");
 
         let mut conn = open_db(&dir.0.join("kura.db")).unwrap();
-        let stats =
-            index_roots(&mut conn, &[dir.0.join("Downloads")], false, false, &dir.0).unwrap();
+        let stats = index_roots(
+            &mut conn,
+            &[dir.0.join("Downloads")],
+            false,
+            false,
+            &dir.0,
+            &[],
+        )
+        .unwrap();
         assert_eq!((stats.indexed, stats.skipped, stats.pruned), (2, 0, 0));
 
         let hits = search(&conn, &parse_query("from whatsapp invoice"), 10).unwrap();
@@ -1202,7 +1446,7 @@ mod tests {
         set_mtime(&new, 60);
         set_mtime(&mid, 30 * 86400);
         let mut conn = open_db(&dir.0.join("kura.db")).unwrap();
-        index_roots(&mut conn, &[dir.0.join("Docs")], false, false, &dir.0).unwrap();
+        index_roots(&mut conn, &[dir.0.join("Docs")], false, false, &dir.0, &[]).unwrap();
         for _ in 0..6 {
             record_open(&conn, &old.to_string_lossy()).unwrap();
         }
@@ -1233,8 +1477,15 @@ mod tests {
 
         let mut conn = open_db(&dir.0.join("kura.db")).unwrap();
         insert_doc(&conn, outside, "document", "");
-        let first =
-            index_roots(&mut conn, &[dir.0.join("Downloads")], false, false, &dir.0).unwrap();
+        let first = index_roots(
+            &mut conn,
+            &[dir.0.join("Downloads")],
+            false,
+            false,
+            &dir.0,
+            &[],
+        )
+        .unwrap();
         assert_eq!((first.indexed, first.hashed), (4, 4));
 
         let hash_of = |conn: &Connection, p: &Path| -> String {
@@ -1256,8 +1507,15 @@ mod tests {
         );
 
         fs::remove_file(&doomed).unwrap();
-        let second =
-            index_roots(&mut conn, &[dir.0.join("Downloads")], false, false, &dir.0).unwrap();
+        let second = index_roots(
+            &mut conn,
+            &[dir.0.join("Downloads")],
+            false,
+            false,
+            &dir.0,
+            &[],
+        )
+        .unwrap();
         assert_eq!((second.indexed, second.skipped, second.pruned), (0, 3, 1));
         let count: i64 = conn
             .query_row(
@@ -1285,8 +1543,15 @@ mod tests {
 
         conn.execute("UPDATE files SET content_hash = ''", [])
             .unwrap();
-        let third =
-            index_roots(&mut conn, &[dir.0.join("Downloads")], false, false, &dir.0).unwrap();
+        let third = index_roots(
+            &mut conn,
+            &[dir.0.join("Downloads")],
+            false,
+            false,
+            &dir.0,
+            &[],
+        )
+        .unwrap();
         assert_eq!((third.skipped, third.hashed), (3, 3));
         assert!(!hash_of(&conn, &small).is_empty());
 
@@ -1329,5 +1594,227 @@ mod origin_kind_tests {
         assert_eq!(origin_kind_for("WhatsApp", "folder://whatsapp"), "whatsapp");
         assert_eq!(origin_kind_for("x.com", "https://x.com/a"), "web");
         assert_eq!(origin_kind_for("", ""), "folder");
+    }
+}
+
+#[cfg(test)]
+mod loop_c_tests {
+    use super::*;
+    use crate::query::parse_query;
+
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new(tag: &str) -> Scratch {
+            let dir = std::env::temp_dir().join(format!("kura-lc-{tag}-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            Scratch(dir)
+        }
+
+        fn write(&self, rel: &str, body: &[u8]) -> PathBuf {
+            let p = self.0.join(rel);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(&p, body).unwrap();
+            p
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn migrates_v2_to_v3_keeping_rows_and_fts() {
+        let dir = Scratch::new("v3");
+        let db = dir.0.join("index.db");
+        {
+            let old = Connection::open(&db).unwrap();
+            old.execute_batch(
+                "CREATE TABLE files (
+                    id INTEGER PRIMARY KEY, path TEXT NOT NULL UNIQUE, name TEXT NOT NULL, ext TEXT NOT NULL,
+                    kind TEXT NOT NULL, size INTEGER NOT NULL, mtime INTEGER NOT NULL,
+                    hidden INTEGER NOT NULL DEFAULT 0, origin_url TEXT NOT NULL DEFAULT '',
+                    origin_label TEXT NOT NULL DEFAULT '', body TEXT NOT NULL DEFAULT '',
+                    content_hash TEXT NOT NULL DEFAULT '', ocr_done INTEGER NOT NULL DEFAULT 0,
+                    open_count INTEGER NOT NULL DEFAULT 0, last_open INTEGER NOT NULL DEFAULT 0,
+                    path_tokens TEXT NOT NULL DEFAULT '');
+                 CREATE VIRTUAL TABLE files_fts USING fts5(name, path_tokens, origin_label, body,
+                    content='files', content_rowid='id', tokenize='unicode61 remove_diacritics 2');
+                 CREATE VIRTUAL TABLE files_tri USING fts5(name, content='files', content_rowid='id', tokenize='trigram');
+                 INSERT INTO files (id, path, name, ext, kind, size, mtime, body, open_count, path_tokens)
+                    VALUES (1, '/h/Docs/tapir-plan.pdf', 'tapir-plan.pdf', 'pdf', 'pdf', 10, 5, 'The tapir roadmap', 4,
+                            ' h Docs tapir plan pdf');
+                 INSERT INTO files_fts (rowid, name, path_tokens, origin_label, body)
+                    VALUES (1, 'tapir-plan.pdf', ' h Docs tapir plan pdf', '', 'The tapir roadmap');
+                 INSERT INTO files_tri (rowid, name) VALUES (1, 'tapir-plan.pdf');
+                 PRAGMA user_version = 2;",
+            )
+            .unwrap();
+        }
+        let conn = open_db(&db).unwrap();
+        for col in ["source", "fingerprint", "meta"] {
+            assert!(has_column(&conn, "files", col).unwrap(), "{col}");
+        }
+        let version: i64 = conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, 3);
+        let (source, opens): (String, i64) = conn
+            .query_row(
+                "SELECT source, open_count FROM files WHERE id = 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((source.as_str(), opens), ("file", 4));
+        let hits = search(&conn, &parse_query("tapir roadmap"), 10).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].source, "file");
+        assert_eq!(search(&conn, &parse_query("tapi"), 10).unwrap().len(), 1);
+        conn.execute_batch("INSERT INTO files_fts(files_fts) VALUES('integrity-check')")
+            .unwrap();
+        assert!(source_state(&conn, "meeting").is_none());
+        drop(conn);
+        let again = open_db(&db).unwrap();
+        assert_eq!(search(&again, &parse_query("tapir"), 10).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn ocr_sidecars_make_screenshots_searchable_by_what_they_show() {
+        let dir = Scratch::new("ocr");
+        let shots = dir.0.join("Shots");
+        let rich = dir.write("Shots/capture-01.png", b"\x89PNG fake one");
+        dir.write(
+            "Shots/capture-01.png.ocr.json",
+            serde_json::json!({
+                "text": "Deploy failed: pelican service unreachable\nkey ghp_0123456789abcdefghijABCDEFGHIJ012345",
+                "lang": "eng",
+                "words": [{ "text": "Deploy", "x": 1, "y": 2, "w": 3, "h": 4 }]
+            })
+            .to_string()
+            .as_bytes(),
+        );
+        let legacy = dir.write("Shots/capture-02.png", b"\x89PNG fake two");
+        dir.write(
+            "Shots/capture-02.ocr.json",
+            br#"{"text":"invoice from the heron bakery"}"#,
+        );
+        let words_only = dir.write("Shots/capture-03.png", b"\x89PNG fake three");
+        dir.write(
+            "Shots/capture-03.png.ocr.json",
+            br#"{"words":[{"text":"quantum"},{"text":"lemur"}]}"#,
+        );
+        let private = dir.write("Shots/capture-04.png", b"\x89PNG fake four");
+        dir.write(
+            "Shots/capture-04.png.ocr.json",
+            br#"{"text":"bank login iguana","private":true}"#,
+        );
+
+        let mut conn = open_db(&dir.0.join("kura.db")).unwrap();
+        let shot_dirs = vec![shots.clone()];
+        let stats = index_roots(
+            &mut conn,
+            std::slice::from_ref(&shots),
+            false,
+            false,
+            &dir.0,
+            &shot_dirs,
+        )
+        .unwrap();
+        assert_eq!(stats.indexed, 4, "sidecars are not entries of their own");
+
+        let hits = search(&conn, &parse_query("pelican unreachable"), 10).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].path, rich.to_string_lossy());
+        assert_eq!(hits[0].kind, "screenshot");
+        assert_eq!(hits[0].match_info.field, "body");
+        assert_eq!(
+            search(&conn, &parse_query("screenshots heron"), 10).unwrap()[0].path,
+            legacy.to_string_lossy()
+        );
+        assert_eq!(
+            search(&conn, &parse_query("quantum lemur"), 10).unwrap()[0].path,
+            words_only.to_string_lossy()
+        );
+        assert!(
+            search(&conn, &parse_query("iguana"), 10)
+                .unwrap()
+                .is_empty()
+        );
+        let body: String = conn
+            .query_row(
+                "SELECT body FROM files WHERE path = ?1",
+                params![rich.to_string_lossy()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(
+            body.contains("[redacted]") && !body.contains("ghp_"),
+            "{body}"
+        );
+        assert!(private.exists());
+
+        let unchanged = index_roots(
+            &mut conn,
+            std::slice::from_ref(&shots),
+            false,
+            false,
+            &dir.0,
+            &shot_dirs,
+        )
+        .unwrap();
+        assert_eq!((unchanged.indexed, unchanged.skipped), (0, 4));
+
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        dir.write(
+            "Shots/capture-02.ocr.json",
+            br#"{"text":"receipt from the kestrel cafe"}"#,
+        );
+        let refreshed = index_roots(
+            &mut conn,
+            std::slice::from_ref(&shots),
+            false,
+            false,
+            &dir.0,
+            &shot_dirs,
+        )
+        .unwrap();
+        assert_eq!(refreshed.indexed, 1);
+        assert_eq!(search(&conn, &parse_query("kestrel"), 10).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn file_walk_never_clobbers_rows_owned_by_a_source() {
+        let dir = Scratch::new("own");
+        let notes = dir.write("Proj/notes.jsonl", b"{}");
+        let mut conn = open_db(&dir.0.join("kura.db")).unwrap();
+        upsert_entry(
+            &conn,
+            &Entry {
+                path: &notes.to_string_lossy(),
+                name: "Launch notes",
+                kind: "note",
+                source: REAPER_NOTES_SOURCE,
+                mtime: 1,
+                origin_label: "Reaper",
+                body: "chapter one",
+                fingerprint: "fp",
+                meta: "",
+                path_tokens: "",
+            },
+        )
+        .unwrap();
+        let stats =
+            index_roots(&mut conn, &[dir.0.join("Proj")], false, false, &dir.0, &[]).unwrap();
+        assert_eq!((stats.indexed, stats.skipped), (0, 1));
+        let (kind, name): (String, String) = conn
+            .query_row("SELECT kind, name FROM files", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap();
+        assert_eq!((kind.as_str(), name.as_str()), ("note", "Launch notes"));
     }
 }

@@ -182,3 +182,206 @@ fn serve_answers_multi_word_queries_without_error() {
     drop(stdin);
     assert!(child.wait().unwrap().success());
 }
+
+fn seed_loop_c(sb: &Sandbox) {
+    let shots = sb.home().join("Pictures/Screenshots");
+    fs::create_dir_all(&shots).unwrap();
+    fs::write(shots.join("shot-7.png"), b"\x89PNG fake").unwrap();
+    fs::write(
+        shots.join("shot-7.png.ocr.json"),
+        format!(
+            r#"{{"text":"pelican deploy dashboard token {}","lang":"eng","words":[]}}"#,
+            SECRETS[1]
+        ),
+    )
+    .unwrap();
+
+    let reaper = sb.root.join("reaper-projects/vid-demo");
+    fs::create_dir_all(&reaper).unwrap();
+    fs::write(
+        reaper.join("notes.jsonl"),
+        "{\"chapter\":\"Intro\",\"text\":\"walk through the heron flow\"}\n",
+    )
+    .unwrap();
+
+    let history = sb.root.join("state/voxtype/history.jsonl");
+    fs::create_dir_all(history.parent().unwrap()).unwrap();
+    fs::write(
+        &history,
+        concat!(
+            "{\"ts\":\"2026-12-01T10:00:00+05:30\",\"raw\":\"um\",\"clean\":\"Book the otter budget review\"}\n",
+            "{\"ts\":\"2026-12-01T10:01:00+05:30\",\"raw\":\"p\",\"clean\":\"my lynx passcode\",\"pp_private\":true}\n",
+        ),
+    )
+    .unwrap();
+
+    let meetings = sb.root.join("share/voxtype/meetings");
+    fs::create_dir_all(&meetings).unwrap();
+    let conn = rusqlite::Connection::open(meetings.join("index.db")).unwrap();
+    conn.execute_batch(&format!(
+        "CREATE TABLE meetings (id TEXT PRIMARY KEY, title TEXT, started_at INTEGER NOT NULL, ended_at INTEGER,
+            duration_secs INTEGER, status TEXT NOT NULL DEFAULT 'active', chunk_count INTEGER NOT NULL DEFAULT 0,
+            storage_path TEXT);
+         CREATE VIRTUAL TABLE meeting_search USING fts5(text, meeting_id UNINDEXED, kind UNINDEXED,
+            segment_id UNINDEXED, start_ms UNINDEXED, speaker UNINDEXED, speaker_key UNINDEXED);
+         INSERT INTO meetings VALUES ('m1', 'Budget review', 1796200000, 1796203600, 3600, 'completed', 4, NULL);
+         INSERT INTO meeting_search (text, meeting_id, kind, speaker)
+            VALUES ('the otter budget doubles next quarter, key {}', 'm1', 'segment', 'Mira');",
+        SECRETS[2]
+    ))
+    .unwrap();
+}
+
+fn mcp_session(sb: &Sandbox, requests: &[serde_json::Value]) -> (Vec<serde_json::Value>, String) {
+    let mut child = sb
+        .command(&["mcp"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    for req in requests {
+        writeln!(stdin, "{req}").unwrap();
+    }
+    writeln!(stdin, "this is not json").unwrap();
+    drop(stdin);
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success());
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    let replies = stdout
+        .lines()
+        .map(|l| {
+            serde_json::from_str::<serde_json::Value>(l).expect("every stdout line is JSON-RPC")
+        })
+        .collect();
+    (replies, String::from_utf8_lossy(&out.stderr).into_owned())
+}
+
+fn tool_call(id: i64, name: &str, args: serde_json::Value) -> serde_json::Value {
+    serde_json::json!({ "jsonrpc": "2.0", "id": id, "method": "tools/call", "params": { "name": name, "arguments": args } })
+}
+
+#[test]
+fn loop_c_sources_index_and_serve_over_mcp() {
+    let sb = Sandbox::new("loopc");
+    seed_loop_c(&sb);
+    let reaper_dir = sb.root.join("reaper-projects");
+    let index = |sb: &Sandbox| -> serde_json::Value {
+        let out = sb
+            .command(&["index"])
+            .env("KURA_REAPER_DIR", &reaper_dir)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+    let stats = index(&sb);
+    assert_eq!(stats["sources"]["meetings"], 1, "{stats}");
+    assert_eq!(stats["sources"]["dictations"], 1, "{stats}");
+    assert_eq!(stats["sources"]["notes"], 1, "{stats}");
+    assert_eq!(stats["sources"]["private_skipped"], 1, "{stats}");
+    let again = index(&sb);
+    assert_eq!(again["sources"]["meetings"], 0, "{again}");
+    assert_eq!(again["sources"]["unchanged"], 3, "{again}");
+
+    let found = sb.json(&["search", "--json", "meetings", "otter"]);
+    let hits = found["hits"].as_array().unwrap();
+    assert_eq!(hits.len(), 1, "{found}");
+    assert_eq!(hits[0]["kind"], "meeting");
+    assert_eq!(hits[0]["source"], "meeting");
+    assert_eq!(hits[0]["name"], "Budget review");
+
+    let db_before = fs::read(sb.db()).unwrap();
+    let (replies, stderr) = mcp_session(
+        &sb,
+        &[
+            serde_json::json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": { "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": { "name": "cli-test", "version": "0" } } }),
+            serde_json::json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
+            serde_json::json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" }),
+            tool_call(
+                3,
+                "kura_search",
+                serde_json::json!({ "query": "pelican", "kind": "screenshot" }),
+            ),
+            tool_call(4, "kura_search", serde_json::json!({ "query": "otter" })),
+            tool_call(5, "kura_recent", serde_json::json!({ "kind": "dictation" })),
+            tool_call(
+                6,
+                "kura_get_context",
+                serde_json::json!({ "path": "voxtype-meeting:m1" }),
+            ),
+        ],
+    );
+    assert!(stderr.contains("read-only"), "{stderr}");
+    assert_eq!(replies.len(), 7, "{replies:?}");
+    assert!(replies.iter().all(|r| r["jsonrpc"] == "2.0"));
+    assert_eq!(replies[0]["result"]["protocolVersion"], "2025-06-18");
+    assert_eq!(replies[1]["result"]["tools"].as_array().unwrap().len(), 3);
+
+    let shot = &replies[2]["result"]["structuredContent"]["results"];
+    assert_eq!(shot.as_array().unwrap().len(), 1, "{shot}");
+    assert_eq!(shot[0]["kind"], "screenshot");
+    assert!(
+        shot[0]["uri"]
+            .as_str()
+            .unwrap()
+            .ends_with("Screenshots/shot-7.png")
+    );
+
+    let kinds: Vec<&str> = replies[3]["result"]["structuredContent"]["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["kind"].as_str().unwrap())
+        .collect();
+    assert!(
+        kinds.contains(&"meeting") && kinds.contains(&"dictation"),
+        "{kinds:?}"
+    );
+
+    let recent = &replies[4]["result"]["structuredContent"]["results"];
+    assert_eq!(recent.as_array().unwrap().len(), 1);
+    assert_eq!(recent[0]["title"], "Book the otter budget review");
+
+    let ctx = &replies[5]["result"]["structuredContent"];
+    assert_eq!(ctx["meta"]["duration_secs"], 3600);
+    assert!(
+        ctx["excerpt"]
+            .as_str()
+            .unwrap()
+            .contains("Mira: the otter budget")
+    );
+    assert_eq!(replies[6]["error"]["code"], -32700);
+
+    let wire = serde_json::to_string(&replies).unwrap();
+    for secret in SECRETS {
+        assert!(!wire.contains(secret), "secret leaked over MCP: {secret}");
+    }
+    assert!(!wire.contains("lynx"), "private dictation leaked");
+    assert_eq!(
+        fs::read(sb.db()).unwrap(),
+        db_before,
+        "mcp must not write the index"
+    );
+}
+
+#[test]
+fn mcp_without_an_index_reports_a_tool_error_and_creates_nothing() {
+    let sb = Sandbox::new("mcp-empty");
+    let (replies, _) = mcp_session(
+        &sb,
+        &[tool_call(
+            1,
+            "kura_search",
+            serde_json::json!({ "query": "x" }),
+        )],
+    );
+    assert_eq!(replies[0]["result"]["isError"], true);
+    assert!(!sb.db().exists());
+    assert!(!sb.root.join("share/kura").exists());
+}

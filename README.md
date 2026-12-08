@@ -18,6 +18,31 @@ kura index --ocr        # also OCR images/screenshots on AC power
 kura search "pdfs from whatsapp last week"
 kura search invoice cursor  # every word must match (name, path, source or text); ranked by BM25 + opens + recency
 kura dups               # exact duplicates >= 64 KB
+kura search --json meetings budget   # meetings, dictations, notes and screenshots share one index
+kura mcp                # read-only MCP memory server over stdio
+```
+
+## Memory sources (schema v3)
+
+A plain `kura index` (no folders given, or with `--sources`) also indexes, incrementally and read-only:
+
+- **Screenshots with OCR**: an image's `<image>.ocr.json` or `<stem>.ocr.json` sidecar (`{text, lang, words: [{text, x, y, w, h}]}` or `{text}`) becomes the image's searchable text. Images under a shot folder are `screenshot`s. Folders: `KURA_SHOTS_DIR` (colon-separated), default `~/Pictures/Screenshots`.
+- **Reaper capture notes**: every `notes.jsonl` under `KURA_REAPER_DIR` (default `$XDG_DATA_HOME/reaper/projects`) is one `note`.
+- **Meetings**: `meetings/index.db` under `KURA_VOXTYPE_DIR` (default `$XDG_DATA_HOME/voxtype`), opened read-only. Transcript text comes from voxtype's own search table (edits applied, deleted lines gone), falling back to `transcript.json`. Each meeting is one `meeting` (`voxtype-meeting:<id>`).
+- **Dictations**: the clean text of `history.jsonl` under `KURA_VOXTYPE_STATE_DIR` (default `$XDG_STATE_HOME/voxtype`). Entries marked `private`, `pp_private`, `sensitive_field`, `sensitive`, `secret`, `incognito` or a private mode are skipped, and so is any entry whose text matches a secret pattern. The raw transcript is never read into the index.
+
+All stored text passes through `src/redact.rs`. A source whose file has not changed is skipped. An entry that disappears or turns private is removed on the next run. `--no-sources` skips all of them.
+
+## MCP
+
+`kura mcp` speaks JSON-RPC 2.0 MCP over stdio (`initialize`, `ping`, `tools/list`, `tools/call`). It opens the index read-only, never creates or migrates it, and logs only to stderr. Tools:
+
+- `kura_search`: `query`, optional `kind` (`all`, `file`, `screenshot`, `meeting`, `dictation`, `note`), `limit` (1–50, default 10), `path_prefix` and `since_days`.
+- `kura_recent`: optional `kind` and `limit` (1–50, default 15), ranked by frecency.
+- `kura_get_context`: `id` or `path` from a result, and `max_chars` (up to 8192, default 2000). Returns metadata and a redacted excerpt.
+
+```json
+{ "mcpServers": { "kura": { "command": "kura", "args": ["mcp"] } } }
 ```
 
 ## kura-ui

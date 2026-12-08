@@ -22,6 +22,10 @@ pub struct ParsedQuery {
     pub before_epoch: Option<i64>,
     pub include_hidden: bool,
     pub chips: Vec<Chip>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path_prefix: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub exclude_kinds: Vec<String>,
 }
 
 struct Token<'a> {
@@ -80,8 +84,17 @@ fn map_kind(tok: &str) -> Option<&'static str> {
         "doc" | "docs" | "document" | "documents" | "docx" => Some("document"),
         "archive" | "archives" | "zip" | "tar" => Some("archive"),
         "code" | "src" | "script" | "scripts" => Some("code"),
+        "meeting" | "meetings" => Some("meeting"),
+        "dictation" | "dictations" | "dictated" => Some("dictation"),
         _ => None,
     }
+}
+
+fn map_typed_kind(tok: &str) -> Option<&'static str> {
+    map_kind(tok).or(match tok {
+        "note" | "notes" => Some("note"),
+        _ => None,
+    })
 }
 
 fn map_month(tok: &str) -> Option<u32> {
@@ -133,7 +146,7 @@ pub fn parse_query_at_filtered(
         let low = raw.to_ascii_lowercase();
 
         if let Some(val) = low.strip_prefix("type:")
-            && let Some(k) = map_kind(val)
+            && let Some(k) = map_typed_kind(val)
         {
             let id = format!("kind:{k}");
             if !is_removed(&id) && !out.kinds.iter().any(|x| x == k) {

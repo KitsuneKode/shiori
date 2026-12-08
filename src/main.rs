@@ -1,8 +1,10 @@
 mod index;
+mod mcp;
 mod origin;
 mod query;
 mod redact;
 mod serve;
+mod sources;
 mod thumb;
 
 use index::{
@@ -29,6 +31,7 @@ fn glyph_for(kind: &str) -> &'static str {
         "audio" => "\u{f0387}",
         "archive" => "\u{f003c}",
         "code" => "\u{f0174}",
+        "meeting" | "dictation" => "\u{f036c}",
         _ => "\u{f0214}",
     }
 }
@@ -63,20 +66,46 @@ fn main() {
         "index" => {
             let include_hidden = args.iter().any(|a| a == "--hidden");
             let with_ocr = args.iter().any(|a| a == "--ocr");
+            let want_sources = args.iter().any(|a| a == "--sources");
+            let no_sources = args.iter().any(|a| a == "--no-sources");
             let custom_roots: Vec<PathBuf> = args
                 .iter()
                 .skip(1)
                 .filter(|a| !a.starts_with('-'))
                 .map(|a| std::path::absolute(a).unwrap_or_else(|_| PathBuf::from(a)))
                 .collect();
+            let shot_dirs = sources::shot_dirs_from_env(&home);
+            let run_sources = !no_sources && (want_sources || custom_roots.is_empty());
             let roots = if custom_roots.is_empty() {
-                default_roots(&home)
+                let mut roots = default_roots(&home);
+                for dir in shot_dirs.iter().filter(|d| d.is_dir()) {
+                    if !roots.iter().any(|r| dir.starts_with(r)) {
+                        roots.push(dir.clone());
+                    }
+                }
+                roots
             } else {
                 custom_roots
             };
             let mut conn = open_db(&db_path).unwrap_or_else(|e| fail("open the index", e));
-            let stats = index_roots(&mut conn, &roots, include_hidden, with_ocr, &home)
-                .unwrap_or_else(|e| fail("index", e));
+            let stats = index_roots(
+                &mut conn,
+                &roots,
+                include_hidden,
+                with_ocr,
+                &home,
+                &shot_dirs,
+            )
+            .unwrap_or_else(|e| fail("index", e));
+            let source_stats = if run_sources {
+                let roots = sources::SourceRoots::from_env(&home);
+                Some(
+                    sources::index_sources(&mut conn, &roots)
+                        .unwrap_or_else(|e| fail("index meetings, dictations and notes", e)),
+                )
+            } else {
+                None
+            };
             println!(
                 "{}",
                 serde_json::json!({
@@ -84,12 +113,19 @@ fn main() {
                     "skipped": stats.skipped,
                     "pruned": stats.pruned,
                     "hashed": stats.hashed,
+                    "sources": source_stats,
                     "db": db_path,
                 })
             );
         }
         "search" | "kuwai" => {
-            let qtext = args.iter().skip(1).cloned().collect::<Vec<_>>().join(" ");
+            let qtext = args
+                .iter()
+                .skip(1)
+                .filter(|a| a.as_str() != "--json")
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(" ");
             let parsed = parse_query(&qtext);
             let conn = open_db(&db_path).unwrap_or_else(|e| fail("open the index", e));
             let hits = search(&conn, &parsed, 15).unwrap_or_else(|e| fail("search", e));
@@ -142,6 +178,12 @@ fn main() {
                 std::process::exit(1);
             }
         }
+        "mcp" => {
+            if let Err(e) = mcp::run_stdio(&db_path) {
+                eprintln!("kura mcp error: {e}");
+                std::process::exit(1);
+            }
+        }
         "dups" => {
             let conn = open_db(&db_path).unwrap_or_else(|e| fail("open the index", e));
             let dups =
@@ -150,10 +192,11 @@ fn main() {
         }
         _ => {
             eprintln!("kura: local visual file finder & retrieval engine");
-            eprintln!("  kura index [--hidden] [--ocr] [DIRS...]");
-            eprintln!("  kura search <natural-language query>");
+            eprintln!("  kura index [--hidden] [--ocr] [--sources|--no-sources] [DIRS...]");
+            eprintln!("  kura search [--json] <natural-language query>");
             eprintln!("  kura kuwai <query>   (kuwai-ext launcher provider JSON)");
             eprintln!("  kura serve --stdio   (JSON-lines query & thumbnail server)");
+            eprintln!("  kura mcp             (read-only MCP memory server over stdio)");
             eprintln!("  kura dups            (exact BLAKE3 duplicates >= 64 KB)");
             eprintln!("  kura open <path>     (log open frecency + xdg-open)");
         }

@@ -121,6 +121,9 @@ pub fn kind_badge(kind: &str) -> &'static str {
         "audio" => "AUD",
         "archive" => "ZIP",
         "code" => "CODE",
+        "meeting" => "MEET",
+        "dictation" => "DICT",
+        "note" => "NOTE",
         _ => "FILE",
     }
 }
