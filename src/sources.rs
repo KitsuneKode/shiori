@@ -90,6 +90,18 @@ pub fn shot_dirs_from_env(home: &Path) -> Vec<PathBuf> {
     })
 }
 
+pub fn kuwai_shots(home: &Path) -> Option<Connection> {
+    let path = xdg("XDG_CACHE_HOME", home, ".cache").join("kuwai/shots-index.db");
+    if !path.symlink_metadata().ok()?.is_file() {
+        return None;
+    }
+    // Never use immutable mode here: newer privacy flags can be in the WAL.
+    let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).ok()?;
+    db.execute_batch("PRAGMA query_only=ON; PRAGMA trusted_schema=OFF")
+        .ok()?;
+    Some(db)
+}
+
 fn truthy(v: &Value) -> bool {
     match v {
         Value::Bool(b) => *b,

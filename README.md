@@ -15,6 +15,10 @@ Fast, local-first visual file finder & retrieval engine for Linux (built for [`k
 ```sh
 kura index              # index curated folders (Downloads, Documents, Pictures, Desktop, Notes)
 kura index --ocr        # also OCR images/screenshots on AC power
+kura index --backfill=8 # instead, attempt at most 8 pending screenshots on AC
+kura review             # image paths, coverage, provider and character count, no OCR text
+kura exclude IMAGE      # remove this exact image path from recall and skip future scans
+kura include IMAGE      # lift the exclusion; run index to bring it back
 kura search "pdfs from whatsapp last week"
 kura search invoice cursor  # every word must match (name, path, source or text); ranked by BM25 + opens + recency
 kura dups               # exact duplicates >= 64 KB
@@ -31,7 +35,17 @@ A plain `kura index` (no folders given, or with `--sources`) also indexes, incre
 - **Meetings**: `meetings/index.db` under `KURA_VOXTYPE_DIR` (default `$XDG_DATA_HOME/voxtype`), opened read-only. Transcript text comes from voxtype's own search table (edits applied, deleted lines gone), falling back to `transcript.json`. Each meeting is one `meeting` (`voxtype-meeting:<id>`).
 - **Dictations**: the clean text of `history.jsonl` under `KURA_VOXTYPE_STATE_DIR` (default `$XDG_STATE_HOME/voxtype`). Entries marked `private`, `pp_private`, `sensitive_field`, `sensitive`, `secret`, `incognito` or a private mode are skipped, and so is any entry whose text matches a secret pattern. The raw transcript is never read into the index.
 
-All stored text passes through `src/redact.rs`. A source whose file has not changed is skipped. An entry that disappears or turns private is removed on the next run. `--no-sources` skips all of them.
+All stored text passes through `src/redact.rs`. `--no-sources` skips the kuwai cache, Reaper notes and voxtype. Adjacent OCR sidecars are part of the regular file walk, including for explicit directories.
+
+### Screenshot recall
+
+`kura index` checks existing screenshots, not just new files. It reads `$XDG_CACHE_HOME/kuwai/shots-index.db` (default `~/.cache/kuwai/shots-index.db`) read-only when sources are enabled. Only rows matching the screenshot's path, size and modification time qualify. A matching `has_secret` flag withholds text. Otherwise a Reaper sidecar takes precedence over cached OCR. Private, malformed, oversized, symlinked, mismatched or older sidecars block fallback rather than triggering another recognition attempt. Private Reaper media directories are not added to the walk.
+
+On the next scan of the image, a changed image revision or OCR input replaces the indexed text and completion flag together. A replacement cannot reuse an unchanged sidecar or cache entry from the previous revision. Removing a sidecar clears its text unless another eligible source supplies text. A first scan cannot prove a legacy cache row belongs to an image replaced with identical size and mtime. Old image rows without revision information are refreshed once; local OCR may need another opt-in run.
+
+`kura review` reports `searchable`, `empty`, `pending`, `withheld` or `excluded`. Exclusions live in the local index and apply to exact paths, not renamed files or copies. They remove the whole image result, not the original or sidecar. Withheld images remain discoverable by filename. `--backfill=N` accepts 1–100 attempts per run; `--ocr` covers all images instead. Both use local `nice`, `timeout` (20 seconds) and Tesseract. Index stats count local `ocr_attempts` and newly `ocr_completed` images across providers.
+
+For image text matches, CLI and stdio search return `match.field: "body"` and `ocr_source` (`sidecar`, `kuwai` or `tesseract`). MCP results expose `match_field` and `ocr_source`; filter-only queries have no matched field.
 
 ## MCP
 

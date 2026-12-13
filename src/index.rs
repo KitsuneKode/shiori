@@ -2,13 +2,13 @@ use crate::origin::{load_browser_origins, origin_from_path_hint, origin_from_xat
 use crate::query::ParsedQuery;
 use crate::redact::redact_secrets;
 use crate::thumb::cached_thumb;
-use rusqlite::{Connection, Result, params};
+use rusqlite::{Connection, OptionalExtension, Result, params};
 use serde::Serialize;
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::Read;
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -42,6 +42,8 @@ pub struct Hit {
     pub origin: Option<OriginInfo>,
     #[serde(rename = "match")]
     pub match_info: MatchInfo,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ocr_source: Option<&'static str>,
     pub thumb: Option<String>,
     pub snippet: String,
     pub score: f64,
@@ -93,6 +95,7 @@ const SCHEMA: &str = "
         fingerprint TEXT NOT NULL DEFAULT '',
         meta TEXT NOT NULL DEFAULT ''
     );
+    CREATE TABLE IF NOT EXISTS image_exclusions (path TEXT PRIMARY KEY);
     CREATE TABLE IF NOT EXISTS source_state (
         source TEXT PRIMARY KEY,
         fingerprint TEXT NOT NULL
@@ -308,9 +311,10 @@ fn extract_text(path: &Path, kind: &str, allow_ocr: bool) -> (String, bool) {
         let mut cmd = Command::new("pdftotext");
         cmd.args(["-l", "15", "-q"]).arg(path).arg("-");
         run_text(&mut cmd, 16_000).filter(|t| !t.is_empty())
-    } else if allow_ocr && (kind == "screenshot" || kind == "image") && on_ac_power() {
+    } else if allow_ocr && (kind == "screenshot" || kind == "image") {
         let mut cmd = Command::new("nice");
-        cmd.args(["-n", "19", "tesseract"])
+        cmd.env("OMP_THREAD_LIMIT", "1")
+            .args(["-n", "19", "timeout", "20s", "tesseract"])
             .arg(path)
             .args(["stdout", "--psm", "3", "-l", "eng"]);
         run_text(&mut cmd, 8_000)
@@ -359,6 +363,61 @@ pub struct IndexStats {
     pub skipped: usize,
     pub pruned: usize,
     pub hashed: usize,
+    pub ocr_attempts: usize,
+    pub ocr_completed: usize,
+}
+
+pub fn set_excluded(conn: &mut Connection, path: &str, excluded: bool) -> Result<()> {
+    let tx = conn.transaction()?;
+    if excluded {
+        tx.execute("INSERT OR IGNORE INTO image_exclusions VALUES (?1)", [path])?;
+        tx.execute(
+            "DELETE FROM files WHERE path=?1 AND source='file' AND kind IN ('image','screenshot')",
+            [path],
+        )?;
+    } else {
+        tx.execute("DELETE FROM image_exclusions WHERE path=?1", [path])?;
+    }
+    tx.commit()
+}
+
+fn ocr_source(fp: &str, done: bool) -> Option<&'static str> {
+    if !done {
+        return None;
+    }
+    match fp.split_once('|')?.1 {
+        "" => Some("tesseract"),
+        s if s.starts_with("sidecar:") => Some("sidecar"),
+        s if s.starts_with("kuwai:") => Some("kuwai"),
+        _ => None,
+    }
+}
+
+pub fn review_images(conn: &Connection) -> Result<Vec<serde_json::Value>> {
+    conn.prepare(
+        "SELECT path, fingerprint, ocr_done, length(body), 0 FROM files
+         WHERE source='file' AND kind IN ('image','screenshot')
+         UNION ALL SELECT path, '', 0, 0, 1 FROM image_exclusions ORDER BY path",
+    )?
+    .query_map([], |r| {
+        let fp: String = r.get(1)?;
+        let done = r.get(2)?;
+        let chars: i64 = r.get(3)?;
+        let status = if r.get::<_, bool>(4)? {
+            "excluded"
+        } else if done {
+            if chars > 0 { "searchable" } else { "empty" }
+        } else if fp.ends_with('|') {
+            "pending"
+        } else {
+            "withheld"
+        };
+        Ok(
+            serde_json::json!({"path": r.get::<_, String>(0)?, "status": status,
+            "ocr_source": ocr_source(&fp, done), "characters": chars}),
+        )
+    })?
+    .collect()
 }
 
 fn under_root(path: &str, root: &str) -> bool {
@@ -377,12 +436,15 @@ fn prune_missing(tx: &Connection, roots: &[PathBuf]) -> Result<usize> {
         return Ok(0);
     }
     let gone: Vec<i64> = tx
-        .prepare("SELECT id, path FROM files")?
+        .prepare("SELECT id, path FROM files WHERE source='file'")?
         .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?
         .collect::<Result<Vec<_>>>()?
         .into_iter()
         .filter(|(_, p)| live.iter().any(|root| under_root(p, root)))
-        .filter(|(_, p)| fs::symlink_metadata(p).is_err())
+        .filter(|(_, p)| match fs::symlink_metadata(p) {
+            Ok(meta) => !meta.is_file(),
+            Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+        })
         .map(|(id, _)| id)
         .collect();
     let mut del = tx.prepare("DELETE FROM files WHERE id = ?1")?;
@@ -392,7 +454,61 @@ fn prune_missing(tx: &Connection, roots: &[PathBuf]) -> Result<usize> {
     Ok(gone.len())
 }
 
-pub fn index_roots(
+#[derive(Default)]
+pub struct OcrOptions {
+    pub all: bool,
+    pub backfill: usize,
+    pub kuwai: Option<Connection>,
+}
+
+enum OcrInput {
+    Missing,
+    Blocked,
+    Sidecar(PathBuf),
+    Kuwai(String),
+}
+
+fn ocr_input(path: &Path, meta: &fs::Metadata, cache: Option<&Connection>) -> (OcrInput, String) {
+    let cached = if let Some(db) = cache {
+        let seconds = meta.mtime() as f64 + meta.mtime_nsec() as f64 / 1e9;
+        let row = db
+            .prepare_cached(
+                "SELECT coalesce(has_secret,1), substr(ocr,1,16000) FROM shots
+             WHERE path=?1 AND size=?2 AND mtime=?3",
+            )
+            .and_then(|mut stmt| {
+                stmt.query_row(params![path.to_str(), meta.len(), seconds], |r| {
+                    Ok((
+                        r.get::<_, i64>(0)? != 0,
+                        r.get::<_, Option<String>>(1)?.unwrap_or_default(),
+                    ))
+                })
+                .optional()
+            });
+        match row {
+            Ok(row) => row,
+            Err(_) => return (OcrInput::Blocked, "unreadable".into()),
+        }
+    } else {
+        None
+    };
+    if matches!(cached, Some((true, _))) {
+        return (OcrInput::Blocked, "flagged".into());
+    }
+    if let Some(side) = ocr_sidecar(path, meta) {
+        return side;
+    }
+    if let Some((false, text)) = cached
+        && !text.trim().is_empty()
+    {
+        let fp = format!("kuwai:{}", blake3::hash(text.as_bytes()));
+        return (OcrInput::Kuwai(text), fp);
+    }
+    (OcrInput::Missing, String::new())
+}
+
+#[cfg(test)]
+fn index_roots(
     conn: &mut Connection,
     roots: &[PathBuf],
     include_hidden: bool,
@@ -400,9 +516,34 @@ pub fn index_roots(
     home: &Path,
     shot_dirs: &[PathBuf],
 ) -> Result<IndexStats> {
+    index_with_ocr(
+        conn,
+        roots,
+        include_hidden,
+        OcrOptions {
+            all: with_ocr,
+            ..Default::default()
+        },
+        home,
+        shot_dirs,
+    )
+}
+
+pub fn index_with_ocr(
+    conn: &mut Connection,
+    roots: &[PathBuf],
+    include_hidden: bool,
+    mut options: OcrOptions,
+    home: &Path,
+    shot_dirs: &[PathBuf],
+) -> Result<IndexStats> {
     let browser_origins = load_browser_origins(home);
     let mut stats = IndexStats::default();
     let tx = conn.transaction()?;
+    let excluded = tx
+        .prepare("SELECT path FROM image_exclusions")?
+        .query_map([], |r| r.get::<_, String>(0))?
+        .collect::<Result<HashSet<_>>>()?;
 
     for root in roots {
         let walker = WalkDir::new(root)
@@ -447,11 +588,28 @@ pub fn index_roots(
                 .and_then(|s| s.to_str())
                 .unwrap_or("")
                 .to_ascii_lowercase();
-            let sidecar = is_image_ext(&ext).then(|| ocr_sidecar(path)).flatten();
-            let fingerprint = sidecar
-                .as_ref()
-                .map(|(_, fp)| fp.clone())
-                .unwrap_or_default();
+            let kind = match classify_kind(path, &ext) {
+                "image" if shot_dirs.iter().any(|d| path.starts_with(d)) => "screenshot",
+                other => other,
+            };
+            let image = is_image_ext(&ext);
+            if image && excluded.contains(&path_str) {
+                stats.skipped += 1;
+                continue;
+            }
+            let (input, stamp) = if image {
+                let cache = options.kuwai.as_ref().filter(|_| kind == "screenshot");
+                ocr_input(path, &meta, cache)
+            } else {
+                (OcrInput::Missing, String::new())
+            };
+            let backfill = kind == "screenshot" && options.backfill > 0;
+            let with_ocr = image && (options.all || backfill) && on_ac_power();
+            let fingerprint = if image {
+                format!("{}|{stamp}", revision(&meta))
+            } else {
+                String::new()
+            };
 
             let existing: Option<(i64, i64, i64, String, String, String)> = tx
                 .query_row(
@@ -459,16 +617,21 @@ pub fn index_roots(
                     params![path_str],
                     |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
                 )
-                .ok();
+                .optional()?;
             if existing.as_ref().is_some_and(|e| e.4 != FILE_SOURCE) {
                 stats.skipped += 1;
                 continue;
             }
+            // A replaced image may inherit a neighbour's sidecar or a cache row
+            // keyed only by path, size and mtime. Wait for that input to change.
+            let same_input_on_replacement = existing.as_ref().is_some_and(|(_, _, _, _, _, fp)| {
+                fp != &fingerprint && fp.split_once('|').is_some_and(|(_, old)| old == stamp)
+            });
             if let Some((old_m, old_s, old_ocr, old_hash, _, old_fp)) = existing
                 && old_m == mtime
                 && old_s == size
                 && old_fp == fingerprint
-                && (!with_ocr || old_ocr == 1 || sidecar.is_some())
+                && (!image || !with_ocr || old_ocr == 1 || !matches!(input, OcrInput::Missing))
             {
                 if old_hash.is_empty()
                     && let Some(h) = head_hash(path)
@@ -483,18 +646,30 @@ pub fn index_roots(
                 continue;
             }
 
-            let kind = match classify_kind(path, &ext) {
-                "image" if shot_dirs.iter().any(|d| path.starts_with(d)) => "screenshot",
-                other => other,
-            };
             let (origin_url, origin_label) = origin_from_xattr(path)
                 .or_else(|| browser_origins.get(path).cloned())
                 .or_else(|| origin_from_path_hint(path))
                 .unwrap_or_default();
-            let (body, ocr_done) = match sidecar.as_ref().and_then(|(p, _)| read_ocr_sidecar(p)) {
-                Some(text) => (redact_secrets(&text).into_owned(), true),
-                None => extract_text(path, kind, with_ocr),
+            let (body, ocr_done) = match input {
+                OcrInput::Missing => {
+                    if with_ocr {
+                        stats.ocr_attempts += 1;
+                        if backfill {
+                            options.backfill -= 1;
+                        }
+                    }
+                    extract_text(path, kind, with_ocr)
+                }
+                _ if same_input_on_replacement => (String::new(), false),
+                OcrInput::Sidecar(p) => read_ocr_sidecar(&p, &name)
+                    .map(|text| (redact_secrets(&text).into_owned(), true))
+                    .unwrap_or_default(),
+                OcrInput::Kuwai(text) => (redact_secrets(&text).into_owned(), true),
+                OcrInput::Blocked => (String::new(), false),
             };
+            if image && ocr_done {
+                stats.ocr_completed += 1;
+            }
             let hash = head_hash(path).unwrap_or_default();
             if !hash.is_empty() {
                 stats.hashed += 1;
@@ -507,8 +682,7 @@ pub fn index_roots(
                    name=excluded.name, ext=excluded.ext, kind=excluded.kind,
                    size=excluded.size, mtime=excluded.mtime, hidden=excluded.hidden,
                    origin_url=excluded.origin_url, origin_label=excluded.origin_label,
-                   body=CASE WHEN excluded.body != '' THEN excluded.body ELSE files.body END,
-                   ocr_done=CASE WHEN excluded.ocr_done = 1 THEN 1 ELSE files.ocr_done END,
+                   body=excluded.body, ocr_done=excluded.ocr_done,
                    content_hash=excluded.content_hash,
                    path_tokens=excluded.path_tokens,
                    fingerprint=excluded.fingerprint
@@ -690,6 +864,7 @@ struct Row {
     origin_url: String,
     source: String,
     snippet: String,
+    ocr_source: Option<&'static str>,
 }
 
 impl Row {
@@ -705,7 +880,8 @@ impl Row {
             origin_label: r.get(7)?,
             origin_url: r.get(8)?,
             source: r.get(9)?,
-            snippet: r.get(10)?,
+            ocr_source: ocr_source(&r.get::<_, String>(10)?, r.get(11)?),
+            snippet: r.get(12)?,
         })
     }
 
@@ -732,6 +908,7 @@ impl Row {
             origin_label: self.origin_label,
             origin,
             match_info,
+            ocr_source: self.ocr_source,
             thumb,
             snippet: self.snippet,
             score,
@@ -740,8 +917,7 @@ impl Row {
     }
 }
 
-const COLUMNS: &str =
-    "f.id, f.path, f.name, f.ext, f.kind, f.size, f.mtime, f.origin_label, f.origin_url, f.source";
+const COLUMNS: &str = "f.id, f.path, f.name, f.ext, f.kind, f.size, f.mtime, f.origin_label, f.origin_url, f.source, f.fingerprint, f.ocr_done";
 
 pub fn search(conn: &Connection, q: &ParsedQuery, limit: usize) -> Result<Vec<Hit>> {
     let mut clauses: Vec<String> = Vec::new();
@@ -828,7 +1004,7 @@ pub fn search(conn: &Connection, q: &ParsedQuery, limit: usize) -> Result<Vec<Hi
         let mut hits = stmt
             .query_map(rusqlite::params_from_iter(values.iter()), |r| {
                 let row = Row::read(r)?;
-                let opens: i64 = r.get(11)?;
+                let opens: i64 = r.get(13)?;
                 Ok((row, opens))
             })?
             .map(|res| {
@@ -863,8 +1039,8 @@ pub fn search(conn: &Connection, q: &ParsedQuery, limit: usize) -> Result<Vec<Hi
     let mut hits = stmt
         .query_map(rusqlite::params_from_iter(values.iter()), |r| {
             let row = Row::read(r)?;
-            let bm25: f64 = r.get(11)?;
-            let opens: i64 = r.get(12)?;
+            let bm25: f64 = r.get(13)?;
+            let opens: i64 = r.get(14)?;
             Ok((row, bm25, opens))
         })?
         .map(|res| {
@@ -1003,23 +1179,49 @@ pub fn file_fingerprint(path: &Path) -> Option<String> {
     Some(format!("{mtime}:{}", meta.len()))
 }
 
-pub fn ocr_sidecar(image: &Path) -> Option<(PathBuf, String)> {
+fn revision(meta: &fs::Metadata) -> String {
+    format!(
+        "{}:{}:{}:{}:{}:{}:{}",
+        meta.dev(),
+        meta.ino(),
+        meta.len(),
+        meta.mtime(),
+        meta.mtime_nsec(),
+        meta.ctime(),
+        meta.ctime_nsec()
+    )
+}
+
+fn ocr_sidecar(image: &Path, meta: &fs::Metadata) -> Option<(OcrInput, String)> {
     let mut beside = image.as_os_str().to_owned();
     beside.push(OCR_SIDECAR_SUFFIX);
     let candidates = [
         PathBuf::from(beside),
         image.with_extension(OCR_SIDECAR_SUFFIX.trim_start_matches('.')),
     ];
-    candidates
-        .into_iter()
-        .find(|p| p.is_file())
-        .and_then(|p| file_fingerprint(&p).map(|fp| (p, format!("ocr:{fp}"))))
+    for (i, p) in candidates.into_iter().enumerate() {
+        let side = match fs::symlink_metadata(&p) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => return Some((OcrInput::Blocked, "unreadable".into())),
+        };
+        let usable = side.is_file()
+            && side.len() <= SIDECAR_MAX_BYTES
+            && (side.mtime(), side.mtime_nsec()) >= (meta.mtime(), meta.mtime_nsec());
+        let input = if usable {
+            OcrInput::Sidecar(p)
+        } else {
+            OcrInput::Blocked
+        };
+        return Some((input, format!("sidecar:{i}:{}", revision(&side))));
+    }
+    None
 }
 
 const SIDECAR_MAX_BYTES: u64 = 4 * 1024 * 1024;
 const SIDECAR_MAX_CHARS: usize = 16_000;
 
-pub fn read_ocr_sidecar(path: &Path) -> Option<String> {
+fn read_ocr_sidecar(path: &Path, image: &str) -> Option<String> {
     let mut raw = String::new();
     File::open(path)
         .ok()?
@@ -1027,7 +1229,7 @@ pub fn read_ocr_sidecar(path: &Path) -> Option<String> {
         .read_to_string(&mut raw)
         .ok()?;
     let doc: serde_json::Value = serde_json::from_str(&raw).ok()?;
-    if crate::sources::is_private(&doc) {
+    if crate::sources::is_private(&doc) || doc.get("image").is_some_and(|v| v != image) {
         return None;
     }
     let text = doc

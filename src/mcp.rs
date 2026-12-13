@@ -112,6 +112,8 @@ fn results_schema() -> Value {
                         "timestamp": { "type": "integer", "description": "Modification time, Unix seconds." },
                         "time": { "type": ["string", "null"], "description": "Local RFC 3339 form of `timestamp`." },
                         "snippet": { "type": "string", "description": "Redacted excerpt, at most 240 characters plus an ellipsis." },
+                        "match_field": { "type": ["string", "null"], "description": "Primary matched field, null for filter-only results." },
+                        "ocr_source": { "type": ["string", "null"], "description": "Image text provider: sidecar, kuwai or tesseract." },
                         "score": { "type": "number", "description": "Relevance or frecency score; higher ranks first." },
                         "origin": { "type": ["string", "null"], "description": "Where the item came from (e.g. a download site), if known." }
                     },
@@ -592,6 +594,8 @@ impl Server {
                     "timestamp": h.mtime,
                     "time": iso_time(h.mtime),
                     "snippet": snippet,
+                    "match_field": (!q.terms.is_empty()).then_some(h.match_info.field),
+                    "ocr_source": h.ocr_source,
                     "score": (h.score * 1000.0).round() / 1000.0,
                     "origin": (!h.origin_label.is_empty()).then_some(h.origin_label),
                 })

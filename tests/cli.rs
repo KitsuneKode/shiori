@@ -81,6 +81,168 @@ fn mode(p: &Path) -> u32 {
 }
 
 #[test]
+fn exclusion_is_reversible_and_never_edits_the_image_or_sidecar() {
+    let sb = Sandbox::new("exclude");
+    let image = sb.home().join("Documents/example.png");
+    let sidecar = image.with_extension("png.ocr.json");
+    fs::write(&image, b"image").unwrap();
+    fs::write(&sidecar, r#"{"text":"kingfisher"}"#).unwrap();
+    sb.run(&["index"]);
+    let review = || sb.json(&["review"])["images"][0].clone();
+    assert_eq!(review()["ocr_source"], "sidecar");
+    assert!(!review().to_string().contains("kingfisher"));
+    sb.run(&["exclude", image.to_str().unwrap()]);
+    assert_eq!(
+        sb.json(&["search", "kingfisher"])["hits"],
+        serde_json::json!([])
+    );
+    sb.run(&["index"]);
+    assert_eq!(review()["status"], "excluded");
+    assert_eq!(
+        sb.json(&["search", "example"])["hits"],
+        serde_json::json!([])
+    );
+    sb.run(&["include", image.to_str().unwrap()]);
+    sb.run(&["index"]);
+    assert_eq!(review()["status"], "searchable");
+    assert_eq!(fs::read(&image).unwrap(), b"image");
+    assert_eq!(
+        fs::read_to_string(&sidecar).unwrap(),
+        r#"{"text":"kingfisher"}"#
+    );
+}
+
+#[test]
+fn backfill_is_bounded_and_never_bypasses_a_private_sidecar() {
+    let sb = Sandbox::new("backfill");
+    let fake = sb.root.join("bin/tesseract");
+    fs::write(&fake, "#!/bin/sh\necho kingfisher\n").unwrap();
+    fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+    let shots = sb.home().join("Pictures/Screenshots");
+    fs::create_dir_all(&shots).unwrap();
+    for name in ["a.png", "b.png", "c.png"] {
+        fs::write(shots.join(name), b"image").unwrap();
+    }
+    fs::write(shots.join("a.png.ocr.json"), r#"{"text":"oldword"}"#).unwrap();
+    assert_eq!(sb.json(&["index"])["ocr_attempts"], 0);
+    fs::write(
+        shots.join("a.png.ocr.json"),
+        r#"{"private":true,"text":"oldword"}"#,
+    )
+    .unwrap();
+    let stats = sb.json(&["index", "--backfill=1"]);
+    assert_eq!(
+        sb.json(&["search", "oldword"])["hits"],
+        serde_json::json!([])
+    );
+    assert_eq!(sb.json(&["review"])["images"][0]["status"], "withheld");
+    if stats["ocr_attempts"] == 1 {
+        assert_eq!(stats["ocr_completed"], 1);
+        sb.run(&["index"]);
+        assert_eq!(
+            sb.json(&["search", "kingfisher"])["hits"][0]["ocr_source"],
+            "tesseract"
+        );
+        assert_eq!(sb.json(&["index", "--ocr"])["ocr_attempts"], 1);
+    } else {
+        assert_eq!(stats["ocr_attempts"], 0, "battery operation skips backfill");
+    }
+}
+
+#[test]
+fn cached_shot_refreshes_without_image_changes() {
+    let sb = Sandbox::new("kuwai");
+    let shots = sb.home().join("Pictures/Screenshots");
+    let cache = sb.root.join("cache/kuwai");
+    fs::create_dir_all(&shots).unwrap();
+    fs::create_dir_all(&cache).unwrap();
+    let image = shots.join("example.png");
+    fs::write(&image, b"image").unwrap();
+    let modified = image.metadata().unwrap().modified().unwrap();
+    let seconds = modified
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs_f64();
+    sb.run(&["index"]);
+    let db = rusqlite::Connection::open(cache.join("shots-index.db")).unwrap();
+    db.execute_batch("CREATE TABLE shots(path TEXT PRIMARY KEY, size INTEGER, mtime REAL, ocr TEXT, has_secret INTEGER)").unwrap();
+    db.execute(
+        "INSERT INTO shots VALUES(?1,5,?2,'kingfisher',0)",
+        (image.to_str().unwrap(), seconds),
+    )
+    .unwrap();
+    let hits = |term| sb.json(&["search", term])["hits"].as_array().unwrap().len();
+    assert_eq!(sb.json(&["index"])["indexed"], 1);
+    assert_eq!(hits("kingfisher"), 1);
+    assert_eq!(sb.json(&["index"])["indexed"], 0);
+    db.execute("UPDATE shots SET ocr='egret'", []).unwrap();
+    sb.run(&["index"]);
+    assert_eq!(hits("kingfisher"), 0);
+    assert_eq!(hits("egret"), 1);
+    db.execute("UPDATE shots SET has_secret=1", []).unwrap();
+    sb.run(&["index"]);
+    assert_eq!(hits("egret"), 0);
+    db.execute("UPDATE shots SET has_secret=0,mtime=mtime-1", [])
+        .unwrap();
+    sb.run(&["index"]);
+    assert_eq!(hits("egret"), 0);
+}
+
+#[test]
+fn replacement_with_same_size_and_mtime_cannot_reuse_sidecar() {
+    let sb = Sandbox::new("replace");
+    let image = sb.home().join("Documents/example.png");
+    fs::write(&image, b"image").unwrap();
+    let modified = image.metadata().unwrap().modified().unwrap();
+    let sidecar = image.with_extension("png.ocr.json");
+    fs::write(&sidecar, r#"{"text":"kingfisher"}"#).unwrap();
+    sb.run(&["index"]);
+    let replacement = image.with_extension("tmp");
+    fs::write(&replacement, b"other").unwrap();
+    fs::File::open(&replacement)
+        .unwrap()
+        .set_modified(modified)
+        .unwrap();
+    fs::rename(&replacement, &image).unwrap();
+    sb.run(&["index"]);
+    sb.run(&["index"]);
+    assert_eq!(
+        sb.json(&["search", "kingfisher"])["hits"],
+        serde_json::json!([])
+    );
+    fs::write(&sidecar, r#"{"text":"bluebird"}"#).unwrap();
+    sb.run(&["index"]);
+    assert_eq!(
+        sb.json(&["search", "bluebird"])["hits"][0]["match"]["field"],
+        "body"
+    );
+}
+
+#[test]
+fn removed_sidecar_invalidates_search_and_completion() {
+    let sb = Sandbox::new("invalidate");
+    let sidecar = sb.home().join("Documents/example.png.ocr.json");
+    fs::write(sb.home().join("Documents/example.png"), b"image").unwrap();
+    fs::write(&sidecar, r#"{"text":"kingfisher"}"#).unwrap();
+    sb.run(&["index"]);
+    let search = || sb.json(&["search", "kingfisher"])["hits"].clone();
+    assert_eq!(search().as_array().unwrap().len(), 1);
+    fs::remove_file(sidecar).unwrap();
+    sb.run(&["index"]);
+    assert_eq!(search(), serde_json::json!([]));
+    let db = rusqlite::Connection::open(sb.db()).unwrap();
+    assert_eq!(
+        db.query_row(
+            "SELECT ocr_done FROM files WHERE name='example.png'",
+            [],
+            |r| r.get::<_, i64>(0)
+        )
+        .unwrap(),
+        0
+    );
+}
+
+#[test]
 fn index_search_redact_and_prune_end_to_end() {
     let sb = Sandbox::new("e2e");
     let docs = sb.home().join("Documents");
@@ -326,6 +488,8 @@ fn loop_c_sources_index_and_serve_over_mcp() {
     let shot = &replies[2]["result"]["structuredContent"]["results"];
     assert_eq!(shot.as_array().unwrap().len(), 1, "{shot}");
     assert_eq!(shot[0]["kind"], "screenshot");
+    assert_eq!(shot[0]["match_field"], "body");
+    assert_eq!(shot[0]["ocr_source"], "sidecar");
     assert!(
         shot[0]["uri"]
             .as_str()
