@@ -248,7 +248,8 @@ fn colors() -> Colors {
     let state = std::env::var_os("XDG_STATE_HOME")
         .map(PathBuf::from)
         .filter(|p| p.is_absolute());
-    theme::resolve_colors(home.as_deref(), state.as_deref(), |p| {
+    let runtime = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from);
+    theme::resolve_colors(home.as_deref(), state.as_deref(), runtime.as_deref(), |p| {
         std::fs::read_to_string(p).ok()
     })
 }

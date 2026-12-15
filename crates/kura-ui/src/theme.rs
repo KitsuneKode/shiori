@@ -52,6 +52,9 @@ pub fn parse_hex(s: &str) -> Option<u32> {
         .trim_matches('"')
         .trim_matches('\'')
         .strip_prefix('#')?;
+    if !h.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
     let full = match h.len() {
         6 => h.to_string(),
         8 => h[..6].to_string(),
@@ -125,6 +128,30 @@ impl Roles<'_> {
     }
 }
 
+fn colors_from_palette_v1(text: &str) -> Option<Colors> {
+    let palette: serde_json::Value = serde_json::from_str(text).ok()?;
+    let mode = palette.get("mode")?.as_str()?;
+    if palette.get("v")? != 1 || !matches!(mode, "light" | "dark") {
+        return None;
+    }
+    let colors = palette.get("colors")?;
+    let get = |key: &str| parse_hex(colors.get(key)?.as_str()?);
+    Some(
+        Roles {
+            mode: Some(mode),
+            bg: get("bg")?,
+            fg: get("fg")?,
+            surface: get("surface_solid").or_else(|| get("surface")),
+            fg_dim: None,
+            border: None,
+            selection: None,
+            accent: get("accent"),
+            danger: get("red"),
+        }
+        .finish(),
+    )
+}
+
 pub fn colors_from_palette_json(text: &str) -> Option<Colors> {
     let v: serde_json::Value = serde_json::from_str(text).ok()?;
     let role = v.get("role")?;
@@ -186,15 +213,24 @@ pub fn colors_from_colors_toml(text: &str) -> Option<Colors> {
 pub fn resolve_colors(
     home: Option<&Path>,
     state_home: Option<&Path>,
+    runtime_dir: Option<&Path>,
     read: impl Fn(&Path) -> Option<String>,
 ) -> Colors {
-    let state = state_home
+    let current = state_home
+        .filter(|p| p.is_absolute())
         .map(Path::to_path_buf)
-        .or_else(|| home.map(|h| h.join(".local/state")));
-    let kuwai = state
-        .map(|s| s.join("kuwai/look/current/palette.json"))
-        .and_then(|p| read(&p))
-        .and_then(|t| colors_from_palette_json(&t));
+        .or_else(|| home.map(|h| h.join(".local/state")))
+        .map(|s| s.join("kuwai/look/current"));
+    let kuwai = [
+        runtime_dir
+            .filter(|p| p.is_absolute())
+            .map(|p| p.join("kuwai/palette.v1.json")),
+        current.as_ref().map(|p| p.join("palette.v1.json")),
+    ]
+    .into_iter()
+    .flatten()
+    .find_map(|p| colors_from_palette_v1(&read(&p)?))
+    .or_else(|| colors_from_palette_json(&read(&current?.join("palette.json"))?));
     let omarchy = || {
         home.map(|h| h.join(".config/omarchy/current/theme/colors.toml"))
             .and_then(|p| read(&p))
@@ -282,6 +318,61 @@ mod tests {
         assert_eq!(dark.accent, DARK.accent);
     }
 
+    const V1: &str = r##"{
+        "v":1, "theme":"paper", "mode":"light",
+        "colors":{"bg":"#eeeeee","fg":"#212121","surface":"#12121280","surface_solid":"#ffffff",
+                  "accent":"#346abc","accent_text":"#456789","on_accent":"#fff","red":"#bc1234",
+                  "orange":"#fa0","green":"#0f0","blue":"#00f","pink":"#fab"},
+        "radii":{"r1":1,"r2":2,"r3":3,"r4":4}, "spacing":{"s1":1,"s2":2,"s3":3,"s4":4,"s5":5},
+        "fonts":{"sans":"Sans","mono":"Mono"}
+    }"##;
+
+    #[test]
+    fn runtime_v1_precedes_state_and_maps_opaque_colors() {
+        let c = resolve_colors(
+            Some(Path::new("/h")),
+            None,
+            Some(Path::new("/run/user/1")),
+            |p| {
+                assert_eq!(p, Path::new("/run/user/1/kuwai/palette.v1.json"));
+                Some(V1.into())
+            },
+        );
+        assert_eq!(c.mode, Mode::Light);
+        assert_eq!((c.bg, c.fg, c.surface), (0xeeeeee, 0x212121, 0xffffff));
+        assert_eq!((c.accent, c.danger), (0x346abc, 0xbc1234));
+        assert_eq!(c.selection, mix(c.bg, c.accent, 0.28));
+        assert_eq!(c.border, mix(c.bg, c.fg, 0.16));
+        assert_eq!(c.fg_dim, mix(c.fg, c.bg, 0.38));
+    }
+
+    #[test]
+    fn invalid_or_unsupported_v1_falls_through_to_state_legacy_and_default() {
+        let resolve = |state: &str, legacy: &str| {
+            resolve_colors(
+                Some(Path::new("/h")),
+                None,
+                Some(Path::new("/runtime")),
+                |p| match p.to_str()? {
+                    "/runtime/kuwai/palette.v1.json" => Some("{".into()),
+                    "/h/.local/state/kuwai/look/current/palette.v1.json" => Some(state.into()),
+                    "/h/.local/state/kuwai/look/current/palette.json" => Some(legacy.into()),
+                    _ => None,
+                },
+            )
+        };
+        assert_eq!(resolve(V1, KUWAI).accent, 0x346abc);
+        for invalid in [
+            "bad json",
+            "{}",
+            &V1.replace(r#""v":1"#, r#""v":2"#),
+            &V1.replace("#eeeeee", "#12345é0"),
+        ] {
+            assert_eq!(resolve(invalid, KUWAI).accent, 0xd46a5e);
+            assert_eq!(resolve(invalid, "["), DARK);
+        }
+    }
+
     #[test]
     fn kuwai_wins_then_omarchy_then_default() {
         let home = PathBuf::from("/h");
@@ -295,10 +386,13 @@ mod tests {
                 .to_string(),
             )
         };
-        assert_eq!(resolve_colors(Some(&home), None, both).accent, 0xd46a5e);
+        assert_eq!(
+            resolve_colors(Some(&home), None, None, both).accent,
+            0xd46a5e
+        );
         let omarchy_only = |p: &Path| p.ends_with("colors.toml").then(|| OMARCHY.to_string());
         assert_eq!(
-            resolve_colors(Some(&home), None, omarchy_only).mode,
+            resolve_colors(Some(&home), None, None, omarchy_only).mode,
             Mode::Light
         );
         let broken_kuwai = |p: &Path| -> Option<String> {
@@ -312,18 +406,21 @@ mod tests {
             )
         };
         assert_eq!(
-            resolve_colors(Some(&home), None, broken_kuwai).accent,
+            resolve_colors(Some(&home), None, None, broken_kuwai).accent,
             0x3b6ea8
         );
-        assert_eq!(resolve_colors(Some(&home), None, |_| None), DARK);
+        assert_eq!(resolve_colors(Some(&home), None, None, |_| None), DARK);
         let seen = std::cell::RefCell::new(Vec::new());
-        resolve_colors(Some(&home), Some(Path::new("/s")), |p| {
+        resolve_colors(Some(&home), Some(Path::new("/s")), None, |p| {
             seen.borrow_mut().push(p.to_path_buf());
             None
         });
         assert_eq!(
-            seen.borrow()[0],
-            PathBuf::from("/s/kuwai/look/current/palette.json")
+            &seen.borrow()[..2],
+            &[
+                PathBuf::from("/s/kuwai/look/current/palette.v1.json"),
+                PathBuf::from("/s/kuwai/look/current/palette.json")
+            ]
         );
     }
 }
