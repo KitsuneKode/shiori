@@ -1,3 +1,4 @@
+use crate::exclusions::{self, Exclusions};
 use crate::origin::{load_browser_origins, origin_from_path_hint, origin_from_xattr};
 use crate::query::ParsedQuery;
 use crate::redact::redact_secrets;
@@ -5,7 +6,7 @@ use crate::thumb::cached_thumb;
 use rusqlite::{Connection, OptionalExtension, Result, params};
 use serde::Serialize;
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::Read;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
@@ -70,7 +71,7 @@ pub fn home_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("/tmp"))
 }
 
-pub const SCHEMA_VERSION: i64 = 3;
+pub const SCHEMA_VERSION: i64 = 4;
 const HASH_HEAD: usize = 64 * 1024;
 
 const SCHEMA: &str = "
@@ -98,7 +99,8 @@ const SCHEMA: &str = "
     CREATE TABLE IF NOT EXISTS image_exclusions (path TEXT PRIMARY KEY);
     CREATE TABLE IF NOT EXISTS source_state (
         source TEXT PRIMARY KEY,
-        fingerprint TEXT NOT NULL
+        fingerprint TEXT NOT NULL,
+        path TEXT
     );
     CREATE INDEX IF NOT EXISTS idx_files_kind_mtime ON files(kind, mtime DESC);
     CREATE INDEX IF NOT EXISTS idx_files_size ON files(size);
@@ -200,6 +202,9 @@ fn migrate(conn: &mut Connection) -> Result<()> {
         if !has_column(&tx, "files", column)? {
             tx.execute_batch(ddl)?;
         }
+    }
+    if !has_column(&tx, "source_state", "path")? {
+        tx.execute_batch("ALTER TABLE source_state ADD COLUMN path TEXT;")?;
     }
     tx.execute_batch("CREATE INDEX IF NOT EXISTS idx_files_source ON files(source);")?;
     if version < 2 {
@@ -352,8 +357,7 @@ fn skip_dir(name: &str, include_hidden: bool) -> bool {
 pub fn default_roots(home: &Path) -> Vec<PathBuf> {
     ["Downloads", "Documents", "Pictures", "Desktop", "Notes"]
         .into_iter()
-        .map(|d| home.join(d))
-        .filter(|p| p.is_dir())
+        .map(|d| exclusions::absolute(&home.join(d)))
         .collect()
 }
 
@@ -365,20 +369,6 @@ pub struct IndexStats {
     pub hashed: usize,
     pub ocr_attempts: usize,
     pub ocr_completed: usize,
-}
-
-pub fn set_excluded(conn: &mut Connection, path: &str, excluded: bool) -> Result<()> {
-    let tx = conn.transaction()?;
-    if excluded {
-        tx.execute("INSERT OR IGNORE INTO image_exclusions VALUES (?1)", [path])?;
-        tx.execute(
-            "DELETE FROM files WHERE path=?1 AND source='file' AND kind IN ('image','screenshot')",
-            [path],
-        )?;
-    } else {
-        tx.execute("DELETE FROM image_exclusions WHERE path=?1", [path])?;
-    }
-    tx.commit()
 }
 
 fn ocr_source(fp: &str, done: bool) -> Option<&'static str> {
@@ -420,30 +410,19 @@ pub fn review_images(conn: &Connection) -> Result<Vec<serde_json::Value>> {
     .collect()
 }
 
-fn under_root(path: &str, root: &str) -> bool {
-    let root = root.trim_end_matches('/');
-    path.strip_prefix(root)
-        .is_some_and(|rest| rest.starts_with('/'))
-}
-
 fn prune_missing(tx: &Connection, roots: &[PathBuf]) -> Result<usize> {
-    let live: Vec<String> = roots
-        .iter()
-        .filter(|r| r.is_dir())
-        .map(|r| r.to_string_lossy().to_string())
-        .collect();
-    if live.is_empty() {
-        return Ok(0);
-    }
     let gone: Vec<i64> = tx
         .prepare("SELECT id, path FROM files WHERE source='file'")?
         .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?
         .collect::<Result<Vec<_>>>()?
         .into_iter()
-        .filter(|(_, p)| live.iter().any(|root| under_root(p, root)))
+        .filter(|(_, p)| roots.iter().any(|root| Path::new(p).starts_with(root)))
         .filter(|(_, p)| match fs::symlink_metadata(p) {
             Ok(meta) => !meta.is_file(),
-            Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+            Err(e) => matches!(
+                e.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ),
         })
         .map(|(id, _)| id)
         .collect();
@@ -458,7 +437,7 @@ fn prune_missing(tx: &Connection, roots: &[PathBuf]) -> Result<usize> {
 pub struct OcrOptions {
     pub all: bool,
     pub backfill: usize,
-    pub kuwai: Option<Connection>,
+    pub kuwai: Option<PathBuf>,
 }
 
 enum OcrInput {
@@ -468,7 +447,12 @@ enum OcrInput {
     Kuwai(String),
 }
 
-fn ocr_input(path: &Path, meta: &fs::Metadata, cache: Option<&Connection>) -> (OcrInput, String) {
+fn ocr_input(
+    path: &Path,
+    meta: &fs::Metadata,
+    cache: Option<&Connection>,
+    excluded: &Exclusions,
+) -> (OcrInput, String) {
     let cached = if let Some(db) = cache {
         let seconds = meta.mtime() as f64 + meta.mtime_nsec() as f64 / 1e9;
         let row = db
@@ -495,7 +479,7 @@ fn ocr_input(path: &Path, meta: &fs::Metadata, cache: Option<&Connection>) -> (O
     if matches!(cached, Some((true, _))) {
         return (OcrInput::Blocked, "flagged".into());
     }
-    if let Some(side) = ocr_sidecar(path, meta) {
+    if let Some(side) = ocr_sidecar(path, meta, excluded) {
         return side;
     }
     if let Some((false, text)) = cached
@@ -540,16 +524,27 @@ pub fn index_with_ocr(
     let browser_origins = load_browser_origins(home);
     let mut stats = IndexStats::default();
     let tx = conn.transaction()?;
-    let excluded = tx
-        .prepare("SELECT path FROM image_exclusions")?
-        .query_map([], |r| r.get::<_, String>(0))?
-        .collect::<Result<HashSet<_>>>()?;
+    let excluded = Exclusions::load(&tx)?;
+    let cache = options
+        .kuwai
+        .as_deref()
+        .filter(|path| !excluded.contains(path))
+        .and_then(crate::sources::kuwai_shots);
+    if let Some(path) = options.kuwai.as_deref()
+        && cache.is_some()
+        && source_path(&tx, "kuwai")?.as_deref() != Some(path)
+    {
+        set_source_state(&tx, "kuwai", path, "")?;
+    }
 
     for root in roots {
         let walker = WalkDir::new(root)
             .max_depth(8)
             .into_iter()
             .filter_entry(|e| {
+                if excluded.contains(e.path()) {
+                    return false;
+                }
                 if e.depth() == 0 {
                     return true;
                 }
@@ -593,13 +588,9 @@ pub fn index_with_ocr(
                 other => other,
             };
             let image = is_image_ext(&ext);
-            if image && excluded.contains(&path_str) {
-                stats.skipped += 1;
-                continue;
-            }
             let (input, stamp) = if image {
-                let cache = options.kuwai.as_ref().filter(|_| kind == "screenshot");
-                ocr_input(path, &meta, cache)
+                let cache = cache.as_ref().filter(|_| kind == "screenshot");
+                ocr_input(path, &meta, cache, &excluded)
             } else {
                 (OcrInput::Missing, String::new())
             };
@@ -608,7 +599,7 @@ pub fn index_with_ocr(
             let fingerprint = if image {
                 format!("{}|{stamp}", revision(&meta))
             } else {
-                String::new()
+                revision(&meta)
             };
 
             let existing: Option<(i64, i64, i64, String, String, String)> = tx
@@ -1159,24 +1150,34 @@ pub fn source_state(conn: &Connection, source: &str) -> Option<String> {
     .ok()
 }
 
-pub fn set_source_state(conn: &Connection, source: &str, fingerprint: &str) -> Result<()> {
+pub fn source_path(conn: &Connection, source: &str) -> Result<Option<PathBuf>> {
+    let path: Option<String> = conn
+        .query_row(
+            "SELECT path FROM source_state WHERE source=?1 AND path IS NOT NULL",
+            [source],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(path.map(PathBuf::from))
+}
+
+pub fn set_source_state(
+    conn: &Connection,
+    source: &str,
+    path: &Path,
+    fingerprint: &str,
+) -> Result<()> {
     conn.execute(
-        "INSERT INTO source_state (source, fingerprint) VALUES (?1, ?2)
-         ON CONFLICT(source) DO UPDATE SET fingerprint = excluded.fingerprint",
-        params![source, fingerprint],
+        "INSERT INTO source_state (source, path, fingerprint) VALUES (?1, ?2, ?3)
+         ON CONFLICT(source) DO UPDATE SET path = excluded.path, fingerprint = excluded.fingerprint",
+        params![source, path.to_string_lossy(), fingerprint],
     )?;
     Ok(())
 }
 
 pub fn file_fingerprint(path: &Path) -> Option<String> {
-    let meta = fs::metadata(path).ok()?;
-    let mtime = meta
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    Some(format!("{mtime}:{}", meta.len()))
+    let meta = fs::symlink_metadata(path).ok()?;
+    meta.is_file().then(|| revision(&meta))
 }
 
 fn revision(meta: &fs::Metadata) -> String {
@@ -1192,13 +1193,24 @@ fn revision(meta: &fs::Metadata) -> String {
     )
 }
 
-fn ocr_sidecar(image: &Path, meta: &fs::Metadata) -> Option<(OcrInput, String)> {
+pub fn ocr_sidecars(image: &Path) -> [PathBuf; 2] {
     let mut beside = image.as_os_str().to_owned();
     beside.push(OCR_SIDECAR_SUFFIX);
-    let candidates = [
+    [
         PathBuf::from(beside),
         image.with_extension(OCR_SIDECAR_SUFFIX.trim_start_matches('.')),
-    ];
+    ]
+}
+
+fn ocr_sidecar(
+    image: &Path,
+    meta: &fs::Metadata,
+    excluded: &Exclusions,
+) -> Option<(OcrInput, String)> {
+    let candidates = ocr_sidecars(image);
+    if candidates.iter().any(|p| excluded.contains(p)) {
+        return Some((OcrInput::Blocked, "excluded".into()));
+    }
     for (i, p) in candidates.into_iter().enumerate() {
         let side = match fs::symlink_metadata(&p) {
             Ok(m) => m,
@@ -1765,14 +1777,6 @@ mod tests {
     }
 
     #[test]
-    fn root_prefixes_do_not_bleed_into_siblings() {
-        assert!(under_root("/h/Downloads/a.txt", "/h/Downloads"));
-        assert!(under_root("/h/Downloads/a.txt", "/h/Downloads/"));
-        assert!(!under_root("/h/Downloads2/a.txt", "/h/Downloads"));
-        assert!(!under_root("/h/Downloads", "/h/Downloads"));
-    }
-
-    #[test]
     fn fts_expressions_drop_empty_terms() {
         assert_eq!(
             fts_expression(&["invoice".into(), "cursor".into()]).as_deref(),
@@ -1829,7 +1833,7 @@ mod loop_c_tests {
     }
 
     #[test]
-    fn migrates_v2_to_v3_keeping_rows_and_fts() {
+    fn migrates_v2_keeping_rows_and_fts() {
         let dir = Scratch::new("v3");
         let db = dir.0.join("index.db");
         {
@@ -1863,7 +1867,7 @@ mod loop_c_tests {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 3);
+        assert_eq!(version, SCHEMA_VERSION);
         let (source, opens): (String, i64) = conn
             .query_row(
                 "SELECT source, open_count FROM files WHERE id = 1",

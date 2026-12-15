@@ -1,3 +1,4 @@
+mod exclusions;
 mod index;
 mod mcp;
 mod origin;
@@ -69,22 +70,24 @@ fn main() {
             println!("{}", serde_json::json!({"images": images}));
         }
         "exclude" | "include" => {
-            if args.len() != 2 {
-                fail(cmd, "expected one image path");
+            if args.len() != 2 || args[1].is_empty() {
+                fail(cmd, "expected one file or folder path");
             }
-            let path = std::path::absolute(&args[1]).unwrap_or_else(|e| fail(cmd, e));
-            if !index::is_image_ext(
-                &path
-                    .extension()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("")
-                    .to_ascii_lowercase(),
-            ) {
-                fail(cmd, "expected an image path");
-            }
+            let input = PathBuf::from(&args[1]);
+            let path = exclusions::absolute(
+                &input
+                    .strip_prefix("~")
+                    .map(|p| home.join(p))
+                    .unwrap_or(input),
+            );
             let mut conn = open_db(&db_path).unwrap_or_else(|e| fail("open the index", e));
-            index::set_excluded(&mut conn, &path.to_string_lossy(), cmd == "exclude")
-                .unwrap_or_else(|e| fail(cmd, e));
+            exclusions::set(
+                &mut conn,
+                &path,
+                cmd == "exclude",
+                &sources::SourceRoots::from_env(&home),
+            )
+            .unwrap_or_else(|e| fail(cmd, e));
             println!(
                 "{}",
                 serde_json::json!({"path":path, "excluded":cmd == "exclude"})
@@ -114,13 +117,13 @@ fn main() {
                 .iter()
                 .skip(1)
                 .filter(|a| !a.starts_with('-'))
-                .map(|a| std::path::absolute(a).unwrap_or_else(|_| PathBuf::from(a)))
+                .map(|a| exclusions::absolute(std::path::Path::new(a)))
                 .collect();
             let shot_dirs = sources::shot_dirs_from_env(&home);
             let run_sources = !no_sources && (want_sources || custom_roots.is_empty());
             let roots = if custom_roots.is_empty() {
                 let mut roots = default_roots(&home);
-                for dir in shot_dirs.iter().filter(|d| d.is_dir()) {
+                for dir in &shot_dirs {
                     if !roots.iter().any(|r| dir.starts_with(r)) {
                         roots.push(dir.clone());
                     }
@@ -137,7 +140,7 @@ fn main() {
                 index::OcrOptions {
                     all: args.iter().any(|a| a == "--ocr"),
                     backfill,
-                    kuwai: run_sources.then(|| sources::kuwai_shots(&home)).flatten(),
+                    kuwai: run_sources.then(|| sources::kuwai_shots_path(&home)),
                 },
                 &home,
                 &shot_dirs,
@@ -247,7 +250,7 @@ fn main() {
                 "  kura index [--hidden] [--ocr|--backfill=N] [--sources|--no-sources] [DIRS...]"
             );
             eprintln!("  kura search [--json] <natural-language query>");
-            eprintln!("  kura review | kura exclude IMAGE | kura include IMAGE");
+            eprintln!("  kura review | kura exclude PATH | kura include PATH");
             eprintln!("  kura kuwai <query>   (kuwai-ext launcher provider JSON)");
             eprintln!("  kura serve --stdio   (JSON-lines query & thumbnail server)");
             eprintln!("  kura mcp             (read-only MCP memory server over stdio)");

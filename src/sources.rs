@@ -1,9 +1,10 @@
+use crate::exclusions::{Exclusions, absolute};
 use crate::index::{
     Entry, REAPER_NOTES_SOURCE, file_fingerprint, path_tokens, prune_source, set_source_state,
     source_state, stored_fingerprint, upsert_entry,
 };
 use crate::redact::redact_secrets;
-use rusqlite::{Connection, OpenFlags, OptionalExtension, Result, params};
+use rusqlite::{Connection, OpenFlags, Result, params};
 use serde::Serialize;
 use serde_json::Value;
 use std::borrow::Cow;
@@ -52,6 +53,7 @@ fn env_dirs(var: &str) -> Option<Vec<PathBuf>> {
     Some(
         std::env::split_paths(&raw)
             .filter(|p| !p.as_os_str().is_empty())
+            .map(|p| absolute(&p))
             .collect(),
     )
 }
@@ -64,6 +66,18 @@ fn xdg(var: &str, home: &Path, fallback: &str) -> PathBuf {
 }
 
 impl SourceRoots {
+    pub fn meetings_db(&self) -> Option<PathBuf> {
+        self.voxtype_dir
+            .as_ref()
+            .map(|dir| absolute(&dir.join("meetings")).join("index.db"))
+    }
+
+    pub fn history(&self) -> Option<PathBuf> {
+        self.voxtype_state_dir
+            .as_ref()
+            .map(|dir| absolute(dir).join("history.jsonl"))
+    }
+
     pub fn from_env(home: &Path) -> SourceRoots {
         let data = xdg("XDG_DATA_HOME", home, ".local/share");
         let state = xdg("XDG_STATE_HOME", home, ".local/state");
@@ -86,12 +100,15 @@ pub fn shot_dirs_from_env(home: &Path) -> Vec<PathBuf> {
             .map(PathBuf::from)
             .filter(|p| p.is_absolute())
             .unwrap_or_else(|| home.join("Pictures"));
-        vec![pictures.join("Screenshots")]
+        vec![absolute(&pictures.join("Screenshots"))]
     })
 }
 
-pub fn kuwai_shots(home: &Path) -> Option<Connection> {
-    let path = xdg("XDG_CACHE_HOME", home, ".cache").join("kuwai/shots-index.db");
+pub fn kuwai_shots_path(home: &Path) -> PathBuf {
+    absolute(&xdg("XDG_CACHE_HOME", home, ".cache").join("kuwai")).join("shots-index.db")
+}
+
+pub fn kuwai_shots(path: &Path) -> Option<Connection> {
     if !path.symlink_metadata().ok()?.is_file() {
         return None;
     }
@@ -190,7 +207,9 @@ pub fn open_foreign_read_only(path: &Path, probe: &str) -> Option<Connection> {
         return None;
     }
     let base = sqlite_uri(path);
-    for query in ["mode=ro", "mode=ro&immutable=1"] {
+    // Immutable SQLite connections ignore WAL changes, including deletions.
+    let immutable = (!wal_path(path).exists()).then_some("mode=ro&immutable=1");
+    for query in std::iter::once("mode=ro").chain(immutable) {
         let uri = format!("{base}?{query}");
         let Ok(conn) = Connection::open_with_flags(
             &uri,
@@ -213,41 +232,59 @@ pub fn open_foreign_read_only(path: &Path, probe: &str) -> Option<Connection> {
 pub fn index_sources(conn: &mut Connection, roots: &SourceRoots) -> Result<SourceStats> {
     let mut stats = SourceStats::default();
     let tx = conn.transaction()?;
-    index_reaper_notes(&tx, &roots.reaper_dirs, &mut stats)?;
-    if let Some(dir) = &roots.voxtype_dir {
-        index_meetings(&tx, &dir.join("meetings/index.db"), &mut stats)?;
+    let excluded = Exclusions::load(&tx)?;
+    index_reaper_notes(&tx, &roots.reaper_dirs, &excluded, &mut stats)?;
+    if let Some(db) = roots.meetings_db() {
+        index_meetings(&tx, &db, &excluded, &mut stats)?;
     }
-    if let Some(dir) = &roots.voxtype_state_dir {
-        index_dictations(&tx, &dir.join("history.jsonl"), &mut stats)?;
+    if let Some(history) = roots.history() {
+        index_dictations(&tx, &history, &excluded, &mut stats)?;
     }
     tx.commit()?;
     Ok(stats)
 }
 
-fn index_reaper_notes(tx: &Connection, dirs: &[PathBuf], stats: &mut SourceStats) -> Result<()> {
-    let live: Vec<&PathBuf> = dirs.iter().filter(|d| d.is_dir()).collect();
-    if live.is_empty() {
+fn clear_source(tx: &Connection, source: &str, stats: &mut SourceStats) -> Result<()> {
+    stats.pruned += tx.execute("DELETE FROM files WHERE source=?1", [source])?;
+    tx.execute("DELETE FROM source_state WHERE source=?1", [source])?;
+    Ok(())
+}
+
+fn index_reaper_notes(
+    tx: &Connection,
+    dirs: &[PathBuf],
+    excluded: &Exclusions,
+    stats: &mut SourceStats,
+) -> Result<()> {
+    if dirs.is_empty() {
         return Ok(());
     }
     let mut seen = HashSet::new();
-    for dir in live {
-        let notes = WalkDir::new(dir)
+    for dir in dirs {
+        let notes = WalkDir::new(absolute(dir))
             .max_depth(4)
             .into_iter()
+            .filter_entry(|e| !excluded.contains(e.path()))
             .flatten()
             .filter(|e| e.file_type().is_file() && e.file_name() == "notes.jsonl");
         for entry in notes {
             let path = entry.path();
             let path_str = path.to_string_lossy().to_string();
-            seen.insert(path_str.clone());
             let Some(fp) = file_fingerprint(path) else {
                 continue;
             };
+            let fp = format!("notes:{fp}");
             if stored_fingerprint(tx, &path_str).as_deref() == Some(fp.as_str()) {
+                seen.insert(path_str);
                 stats.unchanged += 1;
                 continue;
             }
             let Some(note) = read_reaper_notes(path, stats) else {
+                // The ordinary file walk may also cover this project.
+                tx.execute(
+                    "DELETE FROM files WHERE path=?1 AND source='file'",
+                    [&path_str],
+                )?;
                 continue;
             };
             let mtime = entry
@@ -273,6 +310,7 @@ fn index_reaper_notes(tx: &Connection, dirs: &[PathBuf], stats: &mut SourceStats
                     path_tokens: &path_tokens(path),
                 },
             )?;
+            seen.insert(path_str);
             stats.notes += 1;
         }
     }
@@ -336,8 +374,9 @@ fn read_reaper_notes(path: &Path, stats: &mut SourceStats) -> Option<ReaperNotes
     if lines.is_empty() {
         return None;
     }
+    let project = redact_secrets(&project).into_owned();
     let title = match chapter_title {
-        Some(c) => format!("{project} · {}", one_line_title(&c, 60)),
+        Some(c) => format!("{project} · {}", one_line_title(&redact_secrets(&c), 60)),
         None => format!("{project} notes"),
     };
     Some(ReaperNotes {
@@ -355,36 +394,53 @@ struct MeetingRow {
     ended_at: Option<i64>,
     duration_secs: Option<i64>,
     status: String,
-    chunk_count: i64,
     storage_path: Option<String>,
+}
+
+fn row_fingerprint(fields: &[&str]) -> String {
+    let mut hash = blake3::Hasher::new();
+    for field in fields {
+        hash.update(&field.len().to_le_bytes());
+        hash.update(field.as_bytes());
+    }
+    hash.finalize().to_string()
+}
+
+fn wal_path(db: &Path) -> PathBuf {
+    let mut wal = db.as_os_str().to_owned();
+    wal.push("-wal");
+    wal.into()
 }
 
 fn db_fingerprint(db: &Path) -> Option<String> {
     let main = file_fingerprint(db)?;
-    let mut wal = db.as_os_str().to_owned();
-    wal.push("-wal");
-    let wal = Path::new(&wal);
-    let wal = match std::fs::metadata(wal) {
-        Ok(m) if m.len() > 0 => file_fingerprint(wal).unwrap_or_default(),
+    let wal = wal_path(db);
+    let wal = match std::fs::metadata(&wal) {
+        Ok(m) if m.len() > 0 => file_fingerprint(&wal).unwrap_or_default(),
         _ => String::new(),
     };
     Some(format!("{main}|{wal}"))
 }
 
-fn index_meetings(tx: &Connection, db: &Path, stats: &mut SourceStats) -> Result<()> {
-    let Some(fp) = db_fingerprint(db) else {
-        return Ok(());
-    };
-    if source_state(tx, MEETING_SOURCE).as_deref() == Some(fp.as_str()) {
-        stats.unchanged += 1;
-        return Ok(());
+fn index_meetings(
+    tx: &Connection,
+    db: &Path,
+    excluded: &Exclusions,
+    stats: &mut SourceStats,
+) -> Result<()> {
+    if excluded.contains(db) {
+        return clear_source(tx, MEETING_SOURCE, stats);
     }
-    let Some(src) = open_foreign_read_only(db, "SELECT id FROM meetings LIMIT 1") else {
-        return Ok(());
+    let Some(db_fp) = db_fingerprint(db) else {
+        return clear_source(tx, MEETING_SOURCE, stats);
     };
+    let Some(src) = open_foreign_read_only(db, "SELECT id FROM meetings LIMIT 1") else {
+        return clear_source(tx, MEETING_SOURCE, stats);
+    };
+    src.execute_batch("BEGIN")?;
     let rows: Vec<MeetingRow> = match src.prepare(
-        "SELECT id, title, started_at, ended_at, duration_secs, status, chunk_count, storage_path
-         FROM meetings ORDER BY started_at",
+        "SELECT id, title, started_at, ended_at, duration_secs, status, storage_path
+         FROM meetings ORDER BY started_at, id",
     ) {
         Ok(mut stmt) => stmt
             .query_map([], |r| {
@@ -395,51 +451,49 @@ fn index_meetings(tx: &Connection, db: &Path, stats: &mut SourceStats) -> Result
                     ended_at: r.get(3)?,
                     duration_secs: r.get(4)?,
                     status: r.get::<_, Option<String>>(5)?.unwrap_or_default(),
-                    chunk_count: r.get::<_, Option<i64>>(6)?.unwrap_or(0),
-                    storage_path: r.get(7)?,
+                    storage_path: r.get(6)?,
                 })
             })?
             .collect::<Result<Vec<_>>>()?,
-        Err(_) => return Ok(()),
+        Err(_) => return clear_source(tx, MEETING_SOURCE, stats),
     };
+    // Transcript edits do not necessarily touch SQLite. Check those revisions
+    // before skipping the source, without reading unchanged transcript bodies.
+    let mut revision = blake3::Hasher::new();
+    revision.update(db.as_os_str().as_encoded_bytes());
+    revision.update(db_fp.as_bytes());
+    let mut visible = Vec::new();
+    for mut m in rows {
+        m.storage_path = m.storage_path.filter(|s| !s.is_empty());
+        if let Some(storage) = m.storage_path.as_deref() {
+            let dir = absolute(Path::new(storage));
+            let transcript = dir.join("transcript.json");
+            if excluded.contains(&transcript) {
+                continue;
+            }
+            m.storage_path = Some(dir.to_string_lossy().into_owned());
+            revision.update(transcript.as_os_str().as_encoded_bytes());
+            revision.update(file_fingerprint(&transcript).unwrap_or_default().as_bytes());
+        }
+        revision.update(m.id.as_bytes());
+        visible.push(m);
+    }
+    let fp = revision.finalize().to_string();
+    if source_state(tx, MEETING_SOURCE).as_deref() == Some(&fp) {
+        stats.unchanged += 1;
+        return Ok(());
+    }
     let mut seen = HashSet::new();
-    for m in rows {
+    for m in visible {
         let path = format!("{MEETING_PREFIX}{}", m.id);
         seen.insert(path.clone());
-        let version: Option<i64> = src
-            .query_row(
-                "SELECT version FROM meeting_search_state WHERE meeting_id = ?1",
-                params![m.id],
-                |r| r.get(0),
-            )
-            .optional()
-            .ok()
-            .flatten();
-        let transcript_fp = m
-            .storage_path
-            .as_deref()
-            .and_then(|d| file_fingerprint(&Path::new(d).join("transcript.json")))
-            .unwrap_or_default();
-        let row_fp = format!(
-            "{}|{:?}|{:?}|{}|{}|{:?}|{transcript_fp}",
-            m.title.as_deref().unwrap_or(""),
-            m.ended_at,
-            m.duration_secs,
-            m.chunk_count,
-            m.status,
-            version
-        );
-        if stored_fingerprint(tx, &path).as_deref() == Some(row_fp.as_str()) {
-            stats.unchanged += 1;
-            continue;
-        }
         let body = meeting_text(&src, &m);
         let title = m
             .title
             .as_deref()
             .map(str::trim)
             .filter(|t| !t.is_empty())
-            .map(|t| one_line_title(t, 120))
+            .map(|t| one_line_title(&redact_secrets(t), 120))
             .unwrap_or_else(|| {
                 chrono::DateTime::from_timestamp(m.started_at, 0)
                     .map(|d| {
@@ -456,7 +510,14 @@ fn index_meetings(tx: &Connection, db: &Path, stats: &mut SourceStats) -> Result
             "duration_secs": m.duration_secs,
             "status": m.status,
             "storage_path": m.storage_path,
-        });
+        })
+        .to_string();
+        // Search rows may change independently of meeting_search_state.version.
+        let row_fp = row_fingerprint(&[&title, &body, &meta]);
+        if stored_fingerprint(tx, &path).as_deref() == Some(&row_fp) {
+            stats.unchanged += 1;
+            continue;
+        }
         upsert_entry(
             tx,
             &Entry {
@@ -468,20 +529,29 @@ fn index_meetings(tx: &Connection, db: &Path, stats: &mut SourceStats) -> Result
                 origin_label: "Meetings",
                 body: &body,
                 fingerprint: &row_fp,
-                meta: &meta.to_string(),
+                meta: &meta,
                 path_tokens: "",
             },
         )?;
         stats.meetings += 1;
     }
     stats.pruned += prune_source(tx, MEETING_SOURCE, &seen)?;
-    set_source_state(tx, MEETING_SOURCE, &fp)?;
+    set_source_state(tx, MEETING_SOURCE, db, &fp)?;
     Ok(())
 }
 
 fn meeting_text(src: &Connection, m: &MeetingRow) -> String {
     let indexed = indexed_meeting_text(src, &m.id).unwrap_or_default();
-    let text = if indexed.trim().is_empty() {
+    // A completed search index can legitimately have no remaining segments.
+    let text = if indexed.is_empty()
+        && src
+            .query_row(
+                "SELECT 1 FROM meeting_search_state WHERE meeting_id=?1",
+                [&m.id],
+                |_| Ok(()),
+            )
+            .is_err()
+    {
         m.storage_path
             .as_deref()
             .and_then(|dir| transcript_text(src, &m.id, Path::new(dir)))
@@ -539,7 +609,11 @@ fn id_text_map(src: &Connection, sql: &str, id: &str) -> HashMap<i64, String> {
 }
 
 fn transcript_text(src: &Connection, id: &str, dir: &Path) -> Option<String> {
-    let raw = read_capped(&dir.join("transcript.json"), TRANSCRIPT_MAX_BYTES)?;
+    let path = dir.join("transcript.json");
+    if !path.symlink_metadata().ok()?.is_file() {
+        return None;
+    }
+    let raw = read_capped(&path, TRANSCRIPT_MAX_BYTES)?;
     let doc: Value = serde_json::from_str(&raw).ok()?;
     let edits = id_text_map(
         src,
@@ -603,16 +677,26 @@ fn parse_ts(ts: &str) -> Option<i64> {
         .map(|d| d.timestamp())
 }
 
-fn index_dictations(tx: &Connection, history: &Path, stats: &mut SourceStats) -> Result<()> {
+fn index_dictations(
+    tx: &Connection,
+    history: &Path,
+    excluded: &Exclusions,
+    stats: &mut SourceStats,
+) -> Result<()> {
+    if excluded.contains(history) {
+        return clear_source(tx, DICTATION_SOURCE, stats);
+    }
     let Some(fp) = file_fingerprint(history) else {
-        return Ok(());
+        return clear_source(tx, DICTATION_SOURCE, stats);
     };
-    if source_state(tx, DICTATION_SOURCE).as_deref() == Some(fp.as_str()) {
+    if source_state(tx, DICTATION_SOURCE).as_deref() == Some(fp.as_str())
+        && crate::index::source_path(tx, DICTATION_SOURCE)?.as_deref() == Some(history)
+    {
         stats.unchanged += 1;
         return Ok(());
     }
     let Ok(file) = File::open(history) else {
-        return Ok(());
+        return clear_source(tx, DICTATION_SOURCE, stats);
     };
     let mut seen = HashSet::new();
     for line in BufReader::new(file.take(HISTORY_MAX_BYTES)).lines() {
@@ -620,6 +704,12 @@ fn index_dictations(tx: &Connection, history: &Path, stats: &mut SourceStats) ->
         let Ok(obj) = serde_json::from_str::<Value>(line.trim()) else {
             continue;
         };
+        let id = first_str(&obj, &["history_id", "take_id"])
+            .map(|key| format!("{DICTATION_PREFIX}{key}"));
+        // Later revisions of a take, including private ones, supersede earlier lines.
+        if let Some(path) = &id {
+            seen.remove(path);
+        }
         if is_private(&obj) {
             stats.private_skipped += 1;
             continue;
@@ -633,23 +723,19 @@ fn index_dictations(tx: &Connection, history: &Path, stats: &mut SourceStats) ->
         }
         let ts = first_str(&obj, &["ts", "at", "created_at"]).unwrap_or("");
         let digest = blake3::hash(clean.as_bytes()).to_hex();
-        let key = first_str(&obj, &["history_id", "take_id"])
-            .map(str::to_string)
-            .unwrap_or_else(|| format!("{ts}-{}", &digest[..12]));
-        let path = format!("{DICTATION_PREFIX}{key}");
-        if !seen.insert(path.clone()) {
-            continue;
-        }
-        let row_fp = digest[..16].to_string();
-        if stored_fingerprint(tx, &path).as_deref() == Some(row_fp.as_str()) {
-            continue;
-        }
+        let path = id.unwrap_or_else(|| format!("{DICTATION_PREFIX}{ts}-{}", &digest[..12]));
+        seen.insert(path.clone());
         let mtime = parse_ts(ts).unwrap_or(0);
         let meta = serde_json::json!({
             "ts": ts,
             "mode": obj.get("mode").and_then(Value::as_str),
             "chars": clean.chars().count(),
-        });
+        })
+        .to_string();
+        let row_fp = row_fingerprint(&[&digest, &meta]);
+        if stored_fingerprint(tx, &path).as_deref() == Some(&row_fp) {
+            continue;
+        }
         upsert_entry(
             tx,
             &Entry {
@@ -661,14 +747,14 @@ fn index_dictations(tx: &Connection, history: &Path, stats: &mut SourceStats) ->
                 origin_label: "Dictation",
                 body: &cap(clean.to_string(), BODY_MAX_BYTES),
                 fingerprint: &row_fp,
-                meta: &meta.to_string(),
+                meta: &meta,
                 path_tokens: "",
             },
         )?;
         stats.dictations += 1;
     }
     stats.pruned += prune_source(tx, DICTATION_SOURCE, &seen)?;
-    set_source_state(tx, DICTATION_SOURCE, &fp)?;
+    set_source_state(tx, DICTATION_SOURCE, history, &fp)?;
     Ok(())
 }
 

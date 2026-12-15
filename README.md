@@ -1,6 +1,8 @@
-# Shiori (`kura`)
+# Shiori
 
-Fast, local-first visual file finder & retrieval engine for Linux (built for [`kuwai`](https://github.com/KitsuneKode/kuwai) as **Files (Shiori)** and compatible with Omarchy or any Wayland desktop). Ships both the `kura` / `shiori` CLI engine and the standalone GPUI `kura-ui` / `shiori-ui` panel.
+Shiori is a local file and memory finder for Linux. It appears as **Files (Shiori)** in [kuwai](https://github.com/KitsuneKode/kuwai) and also runs on other Wayland desktops.
+
+`kura` is the Rust crate, CLI and index directory name. `shiori` is a CLI alias. Both use the same index at `$XDG_DATA_HOME/kura/index.db` (default `~/.local/share/kura/index.db`). The GPUI panel is `kura-ui`, also called `shiori-ui`.
 
 ## Architecture
 - **Engine**: Single Rust binary + SQLite FTS5 + trigram fallback + open-frecency ranking (`~/.local/share/kura/index.db`). Zero resident daemon at idle.
@@ -17,8 +19,9 @@ kura index              # index curated folders (Downloads, Documents, Pictures,
 kura index --ocr        # also OCR images/screenshots on AC power
 kura index --backfill=8 # instead, attempt at most 8 pending screenshots on AC
 kura review             # image paths, coverage, provider and character count, no OCR text
-kura exclude IMAGE      # remove this exact image path from recall and skip future scans
-kura include IMAGE      # lift the exclusion; run index to bring it back
+kura exclude ~/Documents/draft.pdf    # remove one file from recall
+kura exclude ~/Pictures/Private       # remove a folder and skip its descendants
+kura include ~/Pictures/Private       # lift this rule, then run kura index
 kura search "pdfs from whatsapp last week"
 kura search invoice cursor  # every word must match (name, path, source or text); ranked by BM25 + opens + recency
 kura dups               # exact duplicates >= 64 KB
@@ -26,7 +29,15 @@ kura search --json meetings budget   # meetings, dictations, notes and screensho
 kura mcp                # read-only MCP memory server over stdio
 ```
 
-## Memory sources (schema v3)
+## Exclusions and updates
+
+`kura exclude PATH` immediately removes matching results from the local index and both search tables. Future scans skip the path and everything beneath it, even when you pass an excluded directory explicitly. A rule for `Private` leaves `Private2` alone. The originals stay on disk. Copies and renamed files outside the excluded path are eligible for indexing.
+
+Rules cover regular files, screenshots, Reaper projects and meeting storage folders. Excluding a meeting database or dictation history also removes its virtual results. Excluding an OCR sidecar withholds the image text while keeping the filename searchable. `kura include PATH` removes only that rule. Other rules still apply. Run `kura index` to restore eligible results.
+
+Reindexing refreshes changed content and removes deleted entries within the scanned roots and enabled sources. Run `kura index` once after upgrading to schema v4 to record the locations of external sources. Existing image exclusions carry over.
+
+## Memory sources
 
 A plain `kura index` (no folders given, or with `--sources`) also indexes, incrementally and read-only:
 
@@ -43,7 +54,7 @@ All stored text passes through `src/redact.rs`. `--no-sources` skips the kuwai c
 
 On the next scan of the image, a changed image revision or OCR input replaces the indexed text and completion flag together. A replacement cannot reuse an unchanged sidecar or cache entry from the previous revision. Removing a sidecar clears its text unless another eligible source supplies text. A first scan cannot prove a legacy cache row belongs to an image replaced with identical size and mtime. Old image rows without revision information are refreshed once; local OCR may need another opt-in run.
 
-`kura review` reports `searchable`, `empty`, `pending`, `withheld` or `excluded`. Exclusions live in the local index and apply to exact paths, not renamed files or copies. They remove the whole image result, not the original or sidecar. Withheld images remain discoverable by filename. `--backfill=N` accepts 1–100 attempts per run; `--ocr` covers all images instead. Both use local `nice`, `timeout` (20 seconds) and Tesseract. Index stats count local `ocr_attempts` and newly `ocr_completed` images across providers.
+`kura review` reports `searchable`, `empty`, `pending`, `withheld` or `excluded`. It lists exclusion rules alongside image coverage. Withheld images remain discoverable by filename. `--backfill=N` accepts 1–100 attempts per run; `--ocr` covers all images instead. Both use local `nice`, `timeout` (20 seconds) and Tesseract. Index stats count local `ocr_attempts` and newly `ocr_completed` images across providers.
 
 For image text matches, CLI and stdio search return `match.field: "body"` and `ocr_source` (`sidecar`, `kuwai` or `tesseract`). MCP results expose `match_field` and `ocr_source`; filter-only queries have no matched field.
 
@@ -67,7 +78,9 @@ Resources (all `application/json`, redacted and bounded like the tools; an unkno
 
 ## kura-ui
 
-`kura-ui` is the visual finder, drawn with [GPUI](https://gpui.rs) (`gpui 0.2.2`, Wayland only, no GTK) over `kura serve --stdio`. It lives in its own crate (`crates/kura-ui`), so the `kura` binary never links a toolkit. Its whole palette (light or dark mode, background, surface, text, dimmed text, border, selection, accent and an error colour) follows kuwai (`~/.local/state/kuwai/look/current/palette.json`), then Omarchy (`~/.config/omarchy/current/theme/colors.toml`), then a built-in dark palette with a `#ef7d4a` accent. Roles a palette leaves out are mixed from its background and text.
+`kura-ui` is the visual finder, drawn with [GPUI](https://gpui.rs) (`gpui 0.2.2`, Wayland only, no GTK) over `kura serve --stdio`. It lives in its own crate (`crates/kura-ui`), so the `kura` binary never links a toolkit.
+
+The panel reads kuwai’s `palette.v1` mode and colors from `$XDG_RUNTIME_DIR/kuwai/palette.v1.json` first. It then tries `palette.v1.json` and legacy `palette.json` in `$XDG_STATE_HOME/kuwai/look/current/` (default `~/.local/state/kuwai/look/current/`). Missing or invalid palettes fall through to Omarchy’s `~/.config/omarchy/current/theme/colors.toml`, then the built-in dark theme. The panel prefers the opaque surface and derives dim text, borders and selection from the palette.
 
 Type uses four sizes: 11 (captions, metadata, counts in Geist Mono's tabular figures), 13 (body), 15 (headings) and 18 (the search field). While `kura serve` starts, the panel shows a still skeleton of the list and preview. A failed query, a missing or broken index, or a dead backend shows an inline banner that stays until a later query succeeds or you dismiss it. A long query scrolls with the caret instead of clipping.
 
