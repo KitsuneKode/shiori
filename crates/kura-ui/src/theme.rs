@@ -318,6 +318,14 @@ mod tests {
         assert_eq!(dark.accent, DARK.accent);
     }
 
+    #[test]
+    fn reads_kuwai_palette_v1_contract_fixture() {
+        let c = colors_from_palette_v1(include_str!("../tests/fixtures/palette.v1.json")).unwrap();
+        assert_eq!(c.mode, Mode::Dark);
+        assert_eq!((c.bg, c.fg, c.surface), (0x16161d, 0xffffff, 0x1c1c1f));
+        assert_eq!((c.accent, c.danger), (0x7aa2f7, 0xff453a));
+    }
+
     const V1: &str = r##"{
         "v":1, "theme":"paper", "mode":"light",
         "colors":{"bg":"#eeeeee","fg":"#212121","surface":"#12121280","surface_solid":"#ffffff",

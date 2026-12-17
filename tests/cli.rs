@@ -11,6 +11,26 @@ fn mode(p: &Path) -> u32 {
 }
 
 #[test]
+fn kuwai_provider_emits_launcher_items_with_an_open_command() {
+    let sb = Sandbox::new("launcher");
+    let path = sb.home().join("Documents/Quokka notes.txt");
+    fs::write(&path, "notes").unwrap();
+    sb.run(&["index"]);
+
+    let items = sb.json(&["kuwai", "quokka"]);
+    let [item] = items.as_array().unwrap().as_slice() else {
+        panic!("expected one launcher result: {items}");
+    };
+    assert_eq!(item["title"], "Quokka notes.txt");
+    assert!(item["sub"].as_str().unwrap().contains("~/Documents"));
+    assert!((1..=2).contains(&item["glyph"].as_str().unwrap().chars().count()));
+    assert_eq!(
+        item["run"],
+        serde_json::json!([env!("CARGO_BIN_EXE_kura"), "open", path])
+    );
+}
+
+#[test]
 fn exclusion_is_reversible_and_never_edits_the_image_or_sidecar() {
     let sb = Sandbox::new("exclude");
     let image = sb.home().join("Documents/example.png");

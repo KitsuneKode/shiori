@@ -1,0 +1,40 @@
+{
+  "v": 1,
+  "theme": "Tokyo Night",
+  "mode": "dark",
+  "high_contrast": false,
+  "reduce_motion": false,
+  "text_scale": 1,
+  "colors": {
+    "accent": "#7aa2f7",
+    "accent_text": "#89b4fa",
+    "on_accent": "#111114",
+    "bg": "#16161d",
+    "fg": "#ffffff",
+    "surface": "#111114",
+    "surface_solid": "#1c1c1f",
+    "red": "#ff453a",
+    "orange": "#ff9f0a",
+    "green": "#30d158",
+    "blue": "#0a84ff",
+    "pink": "#ff375f"
+  },
+  "radii": {
+    "r1": 8,
+    "r2": 12,
+    "r3": 16,
+    "r4": 22
+  },
+  "spacing": {
+    "s1": 4,
+    "s2": 8,
+    "s3": 12,
+    "s4": 16,
+    "s5": 24
+  },
+  "fonts": {
+    "sans": "Geist",
+    "mono": "Geist Mono"
+  },
+  "updated_at_ms": 1797270000000
+}

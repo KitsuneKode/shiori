@@ -20,7 +20,7 @@ const MEETING_PREFIX: &str = "voxtype-meeting:";
 const DICTATION_PREFIX: &str = "voxtype-dictation:";
 const BODY_MAX_BYTES: usize = 64 * 1024;
 const TRANSCRIPT_MAX_BYTES: u64 = 8 * 1024 * 1024;
-const HISTORY_MAX_BYTES: u64 = 64 * 1024 * 1024;
+const HISTORY_LINE_MAX_BYTES: u64 = 8 * 1024 * 1024;
 const PRIVATE_KEYS: [&str; 6] = [
     "private",
     "pp_private",
@@ -677,6 +677,19 @@ fn parse_ts(ts: &str) -> Option<i64> {
         .map(|d| d.timestamp())
 }
 
+fn read_history_line(reader: &mut impl BufRead, line: &mut Vec<u8>) -> std::io::Result<usize> {
+    line.clear();
+    let n = reader
+        .take(HISTORY_LINE_MAX_BYTES + 1)
+        .read_until(b'\n', line)?;
+    if line.ends_with(b"\n") {
+        line.pop();
+    } else if line.len() as u64 > HISTORY_LINE_MAX_BYTES {
+        reader.skip_until(b'\n')?;
+    }
+    Ok(n)
+}
+
 fn index_dictations(
     tx: &Connection,
     history: &Path,
@@ -689,6 +702,8 @@ fn index_dictations(
     let Some(fp) = file_fingerprint(history) else {
         return clear_source(tx, DICTATION_SOURCE, stats);
     };
+    // Old fingerprints could describe a scan that stopped at 64 MiB.
+    let fp = format!("jsonl-v2:{fp}");
     if source_state(tx, DICTATION_SOURCE).as_deref() == Some(fp.as_str())
         && crate::index::source_path(tx, DICTATION_SOURCE)?.as_deref() == Some(history)
     {
@@ -698,19 +713,36 @@ fn index_dictations(
     let Ok(file) = File::open(history) else {
         return clear_source(tx, DICTATION_SOURCE, stats);
     };
-    let mut seen = HashSet::new();
-    for line in BufReader::new(file.take(HISTORY_MAX_BYTES)).lines() {
-        let Ok(line) = line else { break };
-        let Ok(obj) = serde_json::from_str::<Value>(line.trim()) else {
+    tx.execute_batch("CREATE TEMP TABLE dictation_seen(path TEXT PRIMARY KEY) WITHOUT ROWID")?;
+    let mut reader = BufReader::new(file);
+    let mut line = Vec::new();
+    loop {
+        match read_history_line(&mut reader, &mut line) {
+            Ok(0) => break,
+            Err(_) => {
+                tx.execute_batch("DROP TABLE dictation_seen")?;
+                return clear_source(tx, DICTATION_SOURCE, stats);
+            }
+            Ok(_) => {}
+        }
+        if line.len() as u64 > HISTORY_LINE_MAX_BYTES {
+            // The missing ID could revoke any earlier take. Resume at the next record.
+            tx.execute("DELETE FROM dictation_seen", [])?;
+            continue;
+        }
+        let Ok(obj) = serde_json::from_slice::<Value>(&line) else {
             continue;
         };
         let id = first_str(&obj, &["history_id", "take_id"])
             .map(|key| format!("{DICTATION_PREFIX}{key}"));
         // Later revisions of a take, including private ones, supersede earlier lines.
         if let Some(path) = &id {
-            seen.remove(path);
+            tx.execute("DELETE FROM dictation_seen WHERE path = ?1", [path])?;
         }
-        if is_private(&obj) {
+        if is_private(&obj)
+            || obj.get("redacted").is_some_and(truthy)
+            || obj.get("deleted").is_some_and(truthy)
+        {
             stats.private_skipped += 1;
             continue;
         }
@@ -724,7 +756,7 @@ fn index_dictations(
         let ts = first_str(&obj, &["ts", "at", "created_at"]).unwrap_or("");
         let digest = blake3::hash(clean.as_bytes()).to_hex();
         let path = id.unwrap_or_else(|| format!("{DICTATION_PREFIX}{ts}-{}", &digest[..12]));
-        seen.insert(path.clone());
+        tx.execute("INSERT OR IGNORE INTO dictation_seen VALUES (?1)", [&path])?;
         let mtime = parse_ts(ts).unwrap_or(0);
         let meta = serde_json::json!({
             "ts": ts,
@@ -753,7 +785,11 @@ fn index_dictations(
         )?;
         stats.dictations += 1;
     }
-    stats.pruned += prune_source(tx, DICTATION_SOURCE, &seen)?;
+    stats.pruned += tx.execute(
+        "DELETE FROM files WHERE source = ?1 AND path NOT IN (SELECT path FROM dictation_seen)",
+        [DICTATION_SOURCE],
+    )?;
+    tx.execute_batch("DROP TABLE dictation_seen")?;
     set_source_state(tx, DICTATION_SOURCE, history, &fp)?;
     Ok(())
 }
@@ -958,6 +994,94 @@ mod tests {
         );
         conn.execute_batch("INSERT INTO files_fts(files_fts) VALUES('integrity-check')")
             .unwrap();
+    }
+
+    #[test]
+    fn private_revision_after_64_mib_removes_search_hit() {
+        use std::io::Write;
+
+        let dir = Scratch::new("dict-large");
+        let history = dir.write(
+            "state/voxtype/history.jsonl",
+            "{\"take_id\":\"a\",\"clean\":\"narwhal\"}\n",
+        );
+        let mut conn = open_db(&dir.0.join("kura/index.db")).unwrap();
+        index_sources(&mut conn, &dir.roots()).unwrap();
+        let hits = |db: &Connection, term| search(db, &parse_query(term), 10).unwrap().len();
+        assert_eq!(hits(&conn, "narwhal"), 1);
+
+        let mut file = fs::OpenOptions::new().append(true).open(&history).unwrap();
+        let padding = format!("{{}}{}\n", " ".repeat(64 * 1024));
+        for _ in 0..1024 {
+            file.write_all(padding.as_bytes()).unwrap();
+        }
+        file.write_all(b"{\"take_id\":\"a\",\"private\":true}\n{\"clean\":\"quokka\"}")
+            .unwrap();
+        index_sources(&mut conn, &dir.roots()).unwrap();
+        assert_eq!(hits(&conn, "narwhal"), 0);
+        assert_eq!(hits(&conn, "quokka"), 1);
+        assert_eq!(index_sources(&mut conn, &dir.roots()).unwrap().unchanged, 1);
+        assert_eq!(hits(&conn, "narwhal"), 0);
+    }
+
+    #[test]
+    fn legacy_history_fingerprint_cannot_keep_a_redacted_hit() {
+        let dir = Scratch::new("dict-old");
+        let history = dir.write(
+            "state/voxtype/history.jsonl",
+            "{\"history_id\":\"a\",\"clean\":\"narwhal\"}\n",
+        );
+        let mut conn = open_db(&dir.0.join("kura/index.db")).unwrap();
+        index_sources(&mut conn, &dir.roots()).unwrap();
+        fs::write(&history, r#"{"history_id":"a","private":true}"#).unwrap();
+        set_source_state(
+            &conn,
+            DICTATION_SOURCE,
+            &history,
+            &file_fingerprint(&history).unwrap(),
+        )
+        .unwrap();
+
+        index_sources(&mut conn, &dir.roots()).unwrap();
+        assert_eq!(count(&conn, DICTATION_SOURCE), 0);
+    }
+
+    #[test]
+    fn oversized_revision_is_never_indexed_in_pieces() {
+        use std::io::Write;
+
+        let dir = Scratch::new("dict-oversize");
+        let history = dir.write(
+            "state/voxtype/history.jsonl",
+            "{\"take_id\":\"a\",\"clean\":\"narwhal\"}\n",
+        );
+        let mut file = fs::OpenOptions::new().append(true).open(&history).unwrap();
+        std::io::copy(
+            &mut std::io::repeat(b' ').take(HISTORY_LINE_MAX_BYTES + 1),
+            &mut file,
+        )
+        .unwrap();
+        file.write_all(b"{\"clean\":\"wombat\"}\n\xff\n{\"clean\":\"quokka\"}\n")
+            .unwrap();
+        let mut conn = open_db(&dir.0.join("kura/index.db")).unwrap();
+        index_sources(&mut conn, &dir.roots()).unwrap();
+        assert_eq!(count(&conn, DICTATION_SOURCE), 1);
+        assert_eq!(search(&conn, &parse_query("quokka"), 10).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn deletion_and_redaction_supersede_text_even_if_the_revision_retains_it() {
+        let dir = Scratch::new("dict-revoke");
+        dir.write(
+            "state/voxtype/history.jsonl",
+            r#"{"take_id":"a","clean":"narwhal"}
+{"take_id":"b","clean":"wombat"}
+{"take_id":"a","clean":"narwhal","deleted":true}
+{"take_id":"b","clean":"wombat","redacted":true}"#,
+        );
+        let mut conn = open_db(&dir.0.join("kura/index.db")).unwrap();
+        index_sources(&mut conn, &dir.roots()).unwrap();
+        assert_eq!(count(&conn, DICTATION_SOURCE), 0);
     }
 
     #[test]
